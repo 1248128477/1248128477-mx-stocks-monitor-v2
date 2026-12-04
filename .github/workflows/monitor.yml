@@ -1,0 +1,101 @@
+name: 妙想选股观察池监控（云端）
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+on:
+  schedule:
+    # 北京时间上午交易时段：UTC 1:00-3:59 = CST 9:00-11:59（9:30开盘，11:30上午收盘）
+    # 注：cron 的分钟字段与小时字段相互独立，「*/5 1-3 * * 1-5」这种步长+范围组合是合法写法，
+    #     与下面拆成的三条单小时条目完全等价。此处拆分仅为可读性与历史习惯，非平台限制。
+    - cron: '*/5 1 * * 1-5'     # UTC 1:00-1:59 每5分钟 → CST 9:00-9:59
+    - cron: '*/5 2 * * 1-5'     # UTC 2:00-2:59 每5分钟 → CST 10:00-10:59
+    - cron: '*/5 3 * * 1-5'     # UTC 3:00-3:59 每5分钟 → CST 11:00-11:59
+    # 北京时间下午交易时段：UTC 5:00-7:59 = CST 13:00-15:59（13:00开盘，15:00收盘）
+    - cron: '*/5 5 * * 1-5'     # UTC 5:00-5:59 每5分钟 → CST 13:00-13:59
+    - cron: '*/5 6 * * 1-5'     # UTC 6:00-6:59 每5分钟 → CST 14:00-14:59
+    - cron: '*/5 7 * * 1-5'     # UTC 7:00-7:59 每5分钟 → CST 15:00-15:59（15:00收盘，尾巴留缓冲）
+    # 独立收盘后 cron：专门兜底 T+1 跟踪抓取（不依赖下午 cron 的尾巴时段）
+    - cron: '5,20 7 * * 1-5'    # 北京 15:05 / 15:20（UTC 7:05/7:20）
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '忽略交易时段守卫（测试用）'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+  # 触发 pages.yml 部署需要 actions: write（REST API workflow_dispatch）
+  actions: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+          # 注意：不要加 fetch-depth: 1！脚本冲突处理依赖 git pull --rebase，
+          # 浅克隆没有完整历史会导致 rebase 找不到 merge-base 而失败。
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Cache pip
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -q
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # ↓↓↓ 新增 1：在扫描前记录已有股票代码（飞书推送要用）↓↓↓
+      - name: 记录扫描前的股票代码
+        run: |
+          python -c "import csv,io; rows=list(csv.DictReader(io.StringIO(open('mx_stocks_screener/观察池_累计.csv', encoding='utf-8-sig').read()))); print('\n'.join(r['代码'] for r in rows))" > /tmp/before_codes.txt
+          echo "扫描前股票数: $(wc -l < /tmp/before_codes.txt)"
+
+      - name: Run monitor (loop, ~2min density)
+        env:
+          EM_API_KEY: ${{ secrets.EM_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python screener_monitor.py --loop ${{ github.event.inputs.force == 'true' && '--force' || '' }}
+
+      # ↓↓↓ 新增 2：扫描完成后，把本次新增股票推送到飞书 ↓↓↓
+      - name: 推送新增股票到飞书
+        if: always()
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}   # 若机器人未开启签名校验，可删掉这一行
+        run: python notify_feishu.py
+
+      - name: 触发 Pages 部署（数据已 push，立即重新部署网站）
+        # 云端 monitor 的 push 用 GITHUB_TOKEN，GitHub 防递归设计下不会触发 pages.yml 的 push 事件；
+        # schedule 触发又不稳定（实测 8/13 全天 0 次）。这里在 monitor 跑完后显式调用
+        # pages.yml 的 workflow_dispatch，让网站跟随每次云端扫描立即更新。
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/pages.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "已触发 pages.yml 部署"
