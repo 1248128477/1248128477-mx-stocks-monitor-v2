@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - 'mx_stocks_screener/观察池_累计.html'
+      - 'mx_stocks_screener/盘中对比记录.html'
+      - 'mx_stocks_screener/次日追踪.html'
+      - 'mx_stocks_screener/15分钟入选.html'
+      - 'mx_stocks_screener/15分钟入选_流水.csv'
   # 定时兜底部署：GitHub 防递归设计下，云端 workflow 用 GITHUB_TOKEN 的 push
   # 不会触发本 workflow（本地用户凭据 push 才会），导致网站停在最后一次
   # 本地 push。加 schedule 后无论数据由谁推送，网站每 5 分钟自动拉最新 HTML 重新部署。
@@ -33,6 +37,13 @@ jobs:
           mkdir -p _site
           cp "mx_stocks_screener/观察池_累计.html" "_site/index.html"
           cp "mx_stocks_screener/观察池_累计.csv" "_site/观察池_累计.csv"
+          # 盘中对比记录页 + 数据（存在才复制）
+          [ -f "mx_stocks_screener/盘中对比记录.html" ] && cp "mx_stocks_screener/盘中对比记录.html" "_site/盘中对比记录.html" || true
+          [ -f "mx_stocks_screener/盘中对比记录_累计.csv" ] && cp "mx_stocks_screener/盘中对比记录_累计.csv" "_site/盘中对比记录_累计.csv" || true
+          [ -f "mx_stocks_screener/盘中命中明细_流水.csv" ] && cp "mx_stocks_screener/盘中命中明细_流水.csv" "_site/盘中命中明细_流水.csv" || true
+          [ -f "mx_stocks_screener/次日追踪.html" ] && cp "mx_stocks_screener/次日追踪.html" "_site/次日追踪.html" || true
+          [ -f "mx_stocks_screener/15分钟入选.html" ] && cp "mx_stocks_screener/15分钟入选.html" "_site/15分钟入选.html" || true
+          [ -f "mx_stocks_screener/15分钟入选_流水.csv" ] && cp "mx_stocks_screener/15分钟入选_流水.csv" "_site/15分钟入选_流水.csv" || true
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
