@@ -379,11 +379,18 @@ def cmd_renew():
 
 # ---------------- 选股与累计逻辑 ----------------
 QUERY = (
-    "A股，剔除北交所、科创板、创业板，剔除ST股和退市股，剔除有新规风险的股票，"
-    "剔除近三个月有减持计划的股票，剔除未来三个月有解禁的股票，剔除近三个月收到监管函或监管工作函的股票，"
-    "剔除最新报告期净利润为负的股票，剔除资产负债率超过70%的股票，"
-    "涨跌幅在3%到5%之间，量比大于1.5，换手率在5%到10%之间，总市值在50亿到200亿之间，近20日有涨停"
+    "A股，剔除北交所、科创板、创业板，剔除ST股和退市股，"
+    "涨跌幅在2.5%到5%之间，量比大于1.2，换手率在5%到10%之间，"
+    "总市值在50亿到200000亿之间，"
+    "MACD大于0且动能转强，15分钟MACD大于0且动能转强"
 )
+# 说明：
+#  - 「当前股价高于基准价」不写入本 QUERY，而由代码层在每个检测时点用实时价与基准价
+#    动态对比实现（见 _fetch_baseline / _process_one_checkpoint）：上午与下午5分钟档基准
+#    为当日开盘价（9:25竞价价），下午15分钟档基准为13:00价。支持多时点分别记录。
+#  - 新条件未包含「剔除净利润为负 / 负债率>70%」等基本面过滤，故关闭基本面二次校验，
+#    避免与用户口径不一致导致误杀。如需恢复，把 FUNDAMENTAL_GATE_ENABLED 改为 True。
+FUNDAMENTAL_GATE_ENABLED = False
 
 # 注：「最新价(元)」「涨跌幅(%)」仅用于首次入选时生成冻结快照（入选价/入选时涨跌幅），
 # 本身不写入 CSV 输出列——避免「实时价」与「冻结基准」并存造成混淆（用户只需入选快照）。
@@ -402,6 +409,9 @@ MAPPING = [
     ("ST股票", "ST股票"),
     ("退市股", "退市股"),
     ("戴帽预期(新规)", "戴帽预期(新规)"),
+    # 技术面快照（新选股条件用到；妙想未在结果中返回该列时留空，不影响主流程）
+    ("MACD", "MACD"),
+    ("15分钟MACD", "15分钟MACD"),
 ]
 T1_COLS = [
     "次日_跟踪状态", "次日_跟踪日期",
@@ -415,6 +425,81 @@ MASTER_COLS = [m[0] for m in MAPPING if m[0] not in _LIVE_ONLY] + [
     "首次入选日期", "首次入选时间", "入选价(元)", "入选时涨跌幅(%)",
     "入选次数", "入选扫描时间点"
 ] + T1_COLS
+
+# ---------------- 盘中时点对比记录（用户自定义策略） ----------------
+# 检测规则（交易日实际时段）：
+#   · 上午 09:35–11:30 每 5 分钟：当前价 > 当日开盘价（9:25竞价价，qt字段[5]）
+#   · 上午 09:45–11:30 每 15 分钟：当前价 > 当日开盘价
+#   · 下午 13:05–15:00 每 5 分钟：当前价 > 当日开盘价
+#   · 下午 13:15–15:00 每 15 分钟：当前价 > 13:00 价格（分时接口 1300 点）
+# 基准价两种：open=开盘价（全天通用）；p1300=13:00价（仅下午15分钟档）。
+# 记录按"代码+日期"聚合为入选池：同一只票一天一行，累计入选次数 + 全部命中时点。
+# 每个 (日期, 档位, 时点) 只处理一次（状态文件去重），命中即推飞书（名称+涨幅一行一只）。
+
+def _gen_times(start, end, step):
+    """生成 [start, end] 内每 step 分钟的 "HH:MM" 时点列表。"""
+    h, m = start
+    eh, em = end
+    out = []
+    cur = h * 60 + m
+    stop = eh * 60 + em
+    while cur <= stop:
+        out.append(f"{cur // 60:02d}:{cur % 60:02d}")
+        cur += step
+    return out
+
+# 5 分钟档：上午 09:35–11:30 + 下午 13:05–15:00，基准统一为开盘价
+CHECKPOINTS_5MIN = _gen_times((9, 35), (11, 30), 5) + _gen_times((13, 5), (15, 0), 5)
+# 15 分钟档：上午 09:45–11:30 基准=开盘价；下午 13:15–15:00 基准=13:00价
+CHECKPOINTS_15MIN_AM = _gen_times((9, 45), (11, 30), 15)   # 基准 open
+CHECKPOINTS_15MIN_PM = _gen_times((13, 15), (15, 0), 15)   # 基准 p1300
+CHECKPOINTS_15MIN = CHECKPOINTS_15MIN_AM + CHECKPOINTS_15MIN_PM
+# 时点 -> 基准类型 / 档位
+CHECKPOINT_META = {}
+for _t in CHECKPOINTS_5MIN:
+    CHECKPOINT_META[_t] = ("开盘价", "5分钟档")
+for _t in CHECKPOINTS_15MIN_AM:
+    CHECKPOINT_META[_t] = ("开盘价", "15分钟档")
+for _t in CHECKPOINTS_15MIN_PM:
+    CHECKPOINT_META[_t] = ("13:00价", "15分钟档")
+CHECKPOINTS = sorted(CHECKPOINT_META.keys())
+# cron 延迟容忍窗口（分钟）
+CHECKPOINT_WINDOW_MIN = 6
+
+RECORD_CSV = OUTPUT_DIR / "盘中对比记录_累计.csv"       # 入选池（代码+日期聚合）
+DETAIL_CSV = OUTPUT_DIR / "盘中命中明细_流水.csv"  # 每次命中的流水（含基准价/时点）
+RECORD_HTML = OUTPUT_DIR / "盘中对比记录.html"
+HTML_15MIN = OUTPUT_DIR / "15分钟入选.html"              # 15分钟档入选专页
+DETAIL_15MIN_CSV = OUTPUT_DIR / "15分钟入选_流水.csv"      # 15分钟档命中流水（派生）
+CHECKPOINT_STATE = OUTPUT_DIR / "盘中检测时点_状态.csv"  # 已处理时点去重（持久化）
+
+# 记录表列：按"判断为什么强"的重要度排序
+# 1 基础识别 → 2 入选统计 → 3 价格对比 → 4 量能 → 5 弹性 → 6 趋势 → 7 估值
+RECORD_COLS = [
+    # 1 基础识别
+    "代码", "名称", "上市板块", "记录日期",
+    # 2 入选统计（核心）
+    "入选次数", "首次入选时间", "最近入选时间", "入选时点明细",
+    # 3 价格对比（策略核心）
+    "当前价(元)", "当日涨幅(%)", "对比基准", "基准价(元)", "高于基准(%)",
+    # 4 量能（重要度：高——放量是强势的直接证据）
+    "量比", "换手率(%)", "成交额(万)",
+    # 5 弹性（重要度：中——日内动能/波幅）
+    "振幅(%)", "涨速(%)",
+    # 6 资金（重要度：高——主力真金白银，解释"为什么强"）
+    "主力净流入(万)", "主力净占比(%)",
+    # 7 趋势（重要度：中——技术面确认）
+    "MACD", "15分钟MACD",
+    # 8 题材（重要度：中——是否板块共振）
+    "所属行业", "概念题材",
+    # 9 估值（重要度：低——背景参考）
+    "市盈率TTM", "市净率", "流通市值(亿)", "总市值(亿)",
+]
+# 命中流水列（每次命中一条，便于追溯每次时点的基准价与价格）
+DETAIL_COLS = [
+    "记录日期", "触发时间", "检测档位", "对比基准", "基准价(元)",
+    "代码", "名称", "当日涨幅(%)", "当前价(元)", "高于基准(%)",
+]
 
 
 def now_shanghai() -> datetime:
@@ -729,19 +814,24 @@ def _remote_covers_local():
     """
     if not _git(["fetch", "origin"]):
         return False  # fetch 失败（网络？）→ 保守走原逻辑
-    # git show 需要仓库相对路径（如 mx_stocks_screener/观察池_累计.csv），不能用文件名
-    rel = MASTER_CSV.relative_to(WORKSPACE).as_posix()
-    ok, text = _git_out(["show", f"origin/main:{rel}"])
-    if not ok or not text:
-        return False
-    try:
-        remote_text = text.lstrip("\ufeff").strip()
-        local_text = MASTER_CSV.read_text(encoding="utf-8-sig").lstrip("\ufeff").strip()
-    except Exception:
-        return False
-    if not local_text:
-        return False  # 本地空池不放弃（防御）
-    return local_text == remote_text
+    # 逐个比较所有数据文件；任一个本地与远端不一致，就说明本地有独有增量，不能放弃提交。
+    # 尤其盘中记录/去重状态文件：它们变化而 CSV 不变时，绝不能被误判为重复双写而 reset 丢失。
+    for p in [MASTER_CSV, RECORD_CSV, DETAIL_CSV, CHECKPOINT_STATE]:
+        rel = p.relative_to(WORKSPACE).as_posix()
+        if not p.exists():
+            continue
+        ok, text = _git_out(["show", f"origin/main:{rel}"])
+        if not ok:
+            # 远端没有该文件（新文件）→ 本地是新增，不能放弃
+            return False
+        try:
+            remote_text = text.lstrip("\ufeff").strip()
+            local_text = p.read_text(encoding="utf-8-sig").lstrip("\ufeff").strip()
+        except Exception:
+            return False
+        if local_text and local_text != remote_text:
+            return False  # 该文件有独有变化 → 保留本地提交
+    return True
 
 
 def git_sync_before() -> bool:
@@ -758,7 +848,20 @@ def _has_data_changes():
     导致 HTML 永远变化、每 3 分钟 commit/push 一次。只有 CSV 数据真正
     变化（新增/更新/T+1 字段变更）才值得渲染与提交。
     """
-    return not _git(["diff", "--quiet", "HEAD", "--", str(MASTER_CSV)])
+    # 纳入所有"数据"文件（含盘中对比记录与其去重状态），任一有变化都需提交。
+    # 注意：untracked 的新文件 git diff 看不到，这里对不存在于 HEAD 的文件用 exists 判断。
+    data_files = [MASTER_CSV, RECORD_CSV, DETAIL_CSV, CHECKPOINT_STATE]
+    for p in data_files:
+        if not p.exists():
+            continue
+        rel = p.relative_to(WORKSPACE).as_posix()
+        ok, _ = _git_out(["cat-file", "-e", f"HEAD:{rel}"])
+        tracked = ok  # HEAD 里存在该文件
+        if not tracked:
+            return True  # 新文件 → 视为有变化
+        if not _git(["diff", "--quiet", "HEAD", "--", str(p)]):
+            return True  # 内容有变化
+    return False
 
 
 def git_sync_after():
@@ -780,7 +883,12 @@ def git_sync_after():
     _git(["add", str(MASTER_CSV)])
     if MASTER_HTML.exists():
         _git(["add", str(MASTER_HTML)])
-    if not _git(["commit", "-m", f"local: 更新观察池 {now_shanghai():%Y-%m-%d %H:%M}"]):
+    # 盘中对比记录：数据 + 去重状态 + 记录页
+    for p in (RECORD_CSV, DETAIL_CSV, CHECKPOINT_STATE, RECORD_HTML, HTML_15MIN,
+              DETAIL_15MIN_CSV, OUTPUT_DIR / "次日追踪.html"):
+        if p.exists():
+            _git(["add", str(p)])
+    if not _git(["commit", "-m", f"local: 更新观察池/盘中记录 {now_shanghai():%Y-%m-%d %H:%M}"]):
         # nothing to commit 也算成功
         return True
     if _git(["push"]):
@@ -919,6 +1027,42 @@ def _quote_link(code, name):
     return f"https://quote.eastmoney.com/{pre}{code}.html", (name or code)
 
 
+def _nav_html(active):
+    """全站统一导航：每个页面都能跳到对应页面（active 为当前页高亮）。"""
+    items = [
+        ("home", "观察池_累计.html", "📋 总记录"),
+        ("record", "盘中对比记录.html", "🏆 入选池"),
+        ("15min", "15分钟入选.html", "⏱ 15分钟"),
+        ("t1", "次日追踪.html", "📅 次日追踪"),
+    ]
+    parts = []
+    for key, href, label in items:
+        parts.append(f'<a href="{href}"' + (' class="on"' if key == active else '')
+                     + f'>{label}</a>')
+    parts.append('<a class="alt" href="盘中命中明细_流水.csv">📄 命中流水</a>')
+    return "".join(parts)
+
+
+# 标的链接按访问设备跳对应端：手机→东方财富统一移动行情页，电脑→东方财富PC行情页。
+# 页面里原有的 href 保持 PC 链接作为兜底，本脚本在浏览器打开时按 UA 自动改写。
+SMART_LINK_JS = r"""
+<script>
+(function () {
+  var mobile = /Android|iPhone|iPad|iPod|Mobile|Windows Phone|BlackBerry/i.test(navigator.userAgent || '');
+  document.querySelectorAll('a[href*="eastmoney.com"]').forEach(function (a) {
+    var m = (a.getAttribute('href') || '').match(/quote\.eastmoney\.com\/(sh|sz)(\d{6})\.html/);
+    if (!m) return;
+    var code = m[1] + m[2];
+    a.href = mobile
+      ? 'https://quote.eastmoney.com/unify/r/' + (m[1] === 'sh' ? '1' : '0') + '.' + m[2]
+      : 'https://quote.eastmoney.com/' + code + '.html';
+    a.title = mobile ? '东方财富手机行情' : '东方财富电脑行情';
+  });
+})();
+</script>
+"""
+
+
 def render_html(pool):
     """把内存池渲染成按日期分组的自包含 HTML 表格，写盘到 MASTER_HTML。
 
@@ -932,9 +1076,13 @@ def render_html(pool):
                   key=lambda x: (x.get("首次入选日期") or "",
                                  x.get("首次入选时间") or "",
                                  x.get("代码") or ""))
+    # 全量展示所有交易日，用翻页浏览（不再截断为最近 6 天）
+    if not rows:
+        return
     MASTER_HTML.parent.mkdir(parents=True, exist_ok=True)
     n = len(HTML_COLS)
-    header_cells = "".join(f"<th>{_esc(c)}</th>" for c in HTML_COLS)
+    _disp = lambda c: "ST标志" if c == "ST股票" else c
+    header_cells = "".join(f"<th>{_esc(_disp(c))}</th>" for c in HTML_COLS)
 
     body_rows = []
     prev_date = None
@@ -960,7 +1108,12 @@ def render_html(pool):
                 )
             else:
                 cells.append(f"<td>{_esc(raw)}</td>")
-        body_rows.append(f"<tr>{''.join(cells)}</tr>")
+        body_rows.append(f'<tr class="data-row" data-date="{_esc(d)}">{"".join(cells)}</tr>')
+
+    # 日期回看按钮（与其他页面同款）
+    _all_dates = sorted({(r.get("首次入选日期") or "").strip() or "未知日期" for r in rows}, reverse=True)
+    date_btns = '<button class="dbtn active" data-d="all">全部</button>' + "".join(
+        f'<button class="dbtn" data-d="{_esc(d)}">{_esc(d)}</button>' for d in _all_dates)
 
     # 点击行选中/取消选中的交互脚本（普通字符串，避免 f-string 转义大括号）
     _row_select_js = """
@@ -976,47 +1129,127 @@ document.querySelector('.wrap table').addEventListener('click', function (e) {
 });
 </script>"""
 
+    # 首页翻页脚本（与其他页同一套视觉与交互，含日期分组行联动）
+    _pager_js = """
+<script>
+var q=document.getElementById('q'), tbl=document.getElementById('tbl');
+var activeDate='all', curPage=1, PAGE_SIZE=12;
+function renderPager(total){
+  var box=document.getElementById('pager');
+  if(total<=1){box.innerHTML='';return;}
+  var h='<button class="pbtn" onclick="goPage(curPage-1)"'+(curPage<=1?' disabled':'')+'>‹ 上一页</button>';
+  h+='<span class="pinfo">第 '+curPage+' / '+total+' 页</span>';
+  h+='<button class="pbtn" onclick="goPage(curPage+1)"'+(curPage>=total?' disabled':'')+'>下一页 ›</button>';
+  box.innerHTML=h;
+}
+function goPage(p){curPage=p;applyFilter();window.scrollTo(0,document.querySelector('.wrap').offsetTop-70);}
+function applyFilter(){
+  var v=q.value.trim().toLowerCase();
+  var all=Array.prototype.slice.call(tbl.querySelectorAll('tbody tr'));
+  all.forEach(function(tr){tr.style.display='none';});
+  var shown=[];
+  all.forEach(function(tr){
+    if(!tr.classList.contains('data-row')) return;
+    var okDate=activeDate==='all'||tr.getAttribute('data-date')===activeDate;
+    var okText=!v||tr.textContent.toLowerCase().indexOf(v)>-1;
+    if(okDate&&okText) shown.push(tr);
+  });
+  var total=Math.max(1,Math.ceil(shown.length/PAGE_SIZE));
+  if(curPage>total)curPage=total; if(curPage<1)curPage=1;
+  var slice=shown.slice((curPage-1)*PAGE_SIZE,curPage*PAGE_SIZE);
+  slice.forEach(function(tr){tr.style.display='';});
+  slice.forEach(function(tr){
+    var k=all.indexOf(tr);
+    for(var j=k;j>=0;j--){
+      var c=all[j];
+      if(c.classList.contains('date-row')||c.classList.contains('head-row')){
+        if(c.style.display==='none') c.style.display='';
+        if(c.classList.contains('date-row')) break;
+      }
+    }
+  });
+  renderPager(total);
+}
+q.addEventListener('input',function(){curPage=1;applyFilter();});
+document.querySelectorAll('.dbtn').forEach(function(b){
+  b.addEventListener('click',function(){
+    document.querySelectorAll('.dbtn').forEach(function(x){x.classList.remove('active');});
+    b.classList.add('active'); activeDate=b.getAttribute('data-d'); curPage=1; applyFilter();
+  });
+});
+applyFilter();
+</script>"""
+
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <title>盘中累计观察池</title>
 <style>
-  body {{ font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-         margin: 16px; color: #24292f; background: #fff; }}
-  h1 {{ font-size: 20px; margin: 8px 0 4px; }}
-  .meta {{ color: #57606a; font-size: 13px; margin-bottom: 12px; }}
-  .wrap {{ overflow-x: auto; }}
-  table {{ border-collapse: collapse; white-space: nowrap; font-size: 13px; }}
-  th, td {{ border: 1px solid #d0d7de; padding: 5px 10px; text-align: left; }}
-  th {{ background: #f6f8fa; font-weight: 600; position: sticky; top: 0; }}
-  .date-row td {{ background: #fff8e6; font-weight: 700; font-size: 14px;
-                  color: #9a6700; }}
-  tr:nth-child(even) {{ background: #fafbfc; }}
-  /* 鼠标悬停：数据行整体加深（日期行/表头行除外） */
-  tr:not(.date-row):not(.head-row) {{ cursor: pointer; }}
-  tr:not(.date-row):not(.head-row):hover td {{ background: #d0e7ff; }}
-  /* 点击选中：该行保持深色标识，再次点击取消 */
-  tr.selected td {{ background: #0969da; color: #fff; font-weight: 600; }}
-  tr.selected td a {{ color: #fff; }}
-  td a {{ color: #0969da; text-decoration: none; }}
-  td a:hover {{ text-decoration: underline; }}
-  .ops-btn {{ position: fixed; top: 14px; right: 16px; z-index: 9;
-             background: #0969da; color: #fff; text-decoration: none;
-             padding: 7px 14px; border-radius: 8px; font-size: 14px; font-weight: 600;
-             box-shadow: 0 1px 4px rgba(0,0,0,.15); }}
-  .ops-btn:hover {{ background: #0860c4; }}
+:root {{ --red:#d1242f; --green:#1a7f37; --ink:#1f2328; --sub:#656d76;
+         --line:#d8dee4; --card:#fff; --accent:#0969da; }}
+* {{ box-sizing:border-box; }}
+body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+       margin:0; color:var(--ink); background:linear-gradient(180deg,#f0f4f9 0,#f6f8fa 220px); }}
+.header {{ padding:22px 20px 6px; max-width:1600px; margin:0 auto; }}
+.header h1 {{ font-size:23px; margin:0 0 6px; letter-spacing:.3px; }}
+.header .rule {{ color:var(--sub); font-size:12.5px; line-height:1.7; }}
+.nav {{ position:fixed; top:16px; right:18px; z-index:20; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }}
+.nav a {{ background:#fff; color:var(--accent); border:1px solid var(--accent);
+          text-decoration:none; padding:8px 12px; border-radius:8px; font-size:12.5px;
+          font-weight:600; box-shadow:0 1px 4px rgba(0,0,0,.08); }}
+.nav a.on {{ background:var(--accent); color:#fff; }}
+.nav a.alt {{ color:var(--red); border-color:var(--red); }}
+.toolbar {{ max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
+.toolbar input {{ flex:1; min-width:200px; padding:9px 12px; border:1px solid var(--line);
+                  border-radius:8px; font-size:13px; }}
+.dates {{ max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }}
+.dates .lbl {{ color:var(--sub); font-size:12.5px; margin-right:4px; }}
+.dbtn {{ background:#fff; border:1px solid var(--line); color:#424a53; padding:5px 11px;
+         border-radius:16px; font-size:12px; cursor:pointer; }}
+.dbtn:hover {{ border-color:var(--accent); color:var(--accent); }}
+.dbtn.active {{ background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }}
+.wrap {{ max-width:1600px; margin:0 auto; padding:0 20px 30px; overflow-x:auto; }}
+table {{ border-collapse:separate; border-spacing:0; white-space:nowrap; font-size:12.5px;
+         background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }}
+th,td {{ border-bottom:1px solid var(--line); border-right:1px solid #eef1f4; padding:7px 10px; text-align:left; }}
+th {{ font-weight:600; background:#f6f8fa; }}
+.date-row td {{ background:#fff8e6; font-weight:700; font-size:14px; color:#9a6700; }}
+tbody tr.data-row:nth-child(even) {{ background:#fafbfc; }}
+tbody tr.data-row:hover td {{ background:#d0e7ff; }}
+tr.data-row {{ cursor:pointer; }}
+tr.selected td {{ background:#0969da; color:#fff; font-weight:600; }}
+tr.selected td a {{ color:#fff; }}
+td a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
+td a:hover {{ text-decoration:underline; }}
+.pager {{ display:flex; gap:10px; justify-content:center; align-items:center; padding:14px 20px 0; flex-wrap:wrap; }}
+.pbtn {{ background:#fff; border:1px solid var(--line); border-radius:8px; padding:7px 14px; font-size:13px; cursor:pointer; color:var(--accent); }}
+.pbtn:disabled {{ opacity:.45; cursor:default; }}
+.pinfo {{ font-size:13px; color:var(--sub); }}
+.foot {{ max-width:1600px; margin:0 auto; padding:0 20px 30px; color:var(--sub); font-size:12px; line-height:1.8; }}
+.foot a {{ color:var(--accent); text-decoration:none; }}
+@media(max-width:640px){{ .header h1{{font-size:19px;}} .nav{{position:static;justify-content:flex-start;padding:10px 16px 0;}} }}
 </style>
 </head>
 <body>
-<a class="ops-btn" href="观察池_操作.html">🎯 操作清单</a>
-<h1>盘中累计观察池</h1>
-<div class="meta">自动生成，最新更新 {now_shanghai():%Y-%m-%d %H:%M} · 完整数据见同目录
-<a href="观察池_累计.csv">观察池_累计.csv</a>（Excel 打开按列对齐）</div>
-<div class="wrap"><table>
+<div class="nav">{_nav_html("home")}</div>
+<div class="header">
+  <h1>📋 总记录 · 盘中累计观察池</h1>
+  <div class="rule">自动生成，最新更新 {now_shanghai():%Y-%m-%d %H:%M} · 全部交易日均可搜索 / 回看 / 翻页，
+  完整历史见 <a href="观察池_累计.csv">观察池_累计.csv</a>（Excel 打开按列对齐）或入选池页。</div>
+</div>
+<div class="toolbar"><input id="q" placeholder="🔍 搜索代码 / 名称…"></div>
+<div class="dates"><span class="lbl">日期回看：</span>{date_btns}</div>
+<div class="wrap"><table id="tbl">
 {chr(10).join(body_rows)}
 </table></div>
+<div class="pager" id="pager"></div>
+<div class="foot">数据由 GitHub Actions 自动生成 ·
+<a href="盘中对比记录.html">入选池</a> · <a href="15分钟入选.html">15分钟入选</a> ·
+<a href="次日追踪.html">次日追踪</a> · <a href="盘中命中明细_流水.csv">命中流水</a></div>
 {_row_select_js}
+{_pager_js}
+{SMART_LINK_JS}
 </body>
 </html>
 """
@@ -1025,7 +1258,8 @@ document.querySelector('.wrap table').addEventListener('click', function (e) {
 
 
 def _scan_once(pool, force):
-    """单次扫描并合并；返回是否有命中。"""
+    """单次扫描：选股 → 合并观察池 → 命中检测时点时做盘中对比记录+飞书推送。
+    返回是否有命中。"""
     now = now_shanghai()
     if not force and not in_trading_hours(now):
         print(f"[跳过] {now:%Y-%m-%d %H:%M} 非交易时段")
@@ -1035,14 +1269,1126 @@ def _scan_once(pool, force):
     print(f"[结果] 本次命中 {len(rows)} 只")
     if not rows:
         return False
-    # 基本面二次校验：TTM 净利<0 / 负债率>70% 硬拦截（不依赖妙想 prompt 自觉）
-    rows = _fundamental_gate(rows)
-    if not rows:
-        print("[基本面] 候选全部被拦截，本轮无新增")
-        return False
+    # 基本面二次校验（默认关闭：新策略未含基本面过滤条件，避免误杀）
+    if FUNDAMENTAL_GATE_ENABLED:
+        rows = _fundamental_gate(rows)
+        if not rows:
+            print("[基本面] 候选全部被拦截，本轮无新增")
+            return False
     added, updated = _merge_rows(pool, rows, now)
     print(f"[累计] 本次新增 {len(added)}: {added} | 刷新 {len(updated)}: {updated}")
+    # 盘中时点对比记录（核心新功能）：命中检测时点时，对比 9:30 基准价并记录+推送
+    try:
+        record_checkpoint(rows, now, force)
+    except Exception as e:
+        print(f"[盘中记录] 本轮记录失败（不影响选股）: {type(e).__name__}: {e}")
     return True
+
+
+# ============ 盘中时点对比记录：核心实现 ============
+def match_checkpoint(now):
+    """判定当前时刻归属哪些检测时点（5 分钟档与 15 分钟档各自独立匹配）。
+
+    返回 [(checkpoint, baseline_type, grade, trigger_time), ...] 或 []。
+    · 对 5 分钟时点集、15 分钟时点集分别找"最近且未超过窗口"的那个时点。
+    · 同一时刻通常同时命中两档（如 09:45），两档各自独立处理、独立去重。
+    · 窗口外的时刻返回空（例如 09:46~09:49 不在任何时点窗口内则跳过）。
+    """
+    cur = now.hour * 60 + now.minute
+    trigger = now.strftime("%Y-%m-%d %H:%M:%S")
+    matched = []
+    # 5 分钟档：基准统一开盘价
+    best5 = None
+    for cp in CHECKPOINTS_5MIN:
+        diff = cur - (int(cp[:2]) * 60 + int(cp[3:]))
+        if 0 <= diff <= CHECKPOINT_WINDOW_MIN:
+            best5 = cp
+    if best5:
+        matched.append((best5, "开盘价", "5分钟档", trigger))
+    # 15 分钟档：上午基准开盘价、下午基准13:00价
+    for pool, base in ((CHECKPOINTS_15MIN_AM, "开盘价"),
+                       (CHECKPOINTS_15MIN_PM, "13:00价")):
+        best = None
+        for cp in pool:
+            diff = cur - (int(cp[:2]) * 60 + int(cp[3:]))
+            if 0 <= diff <= CHECKPOINT_WINDOW_MIN:
+                best = cp
+        if best:
+            matched.append((best, base, "15分钟档", trigger))
+    return matched
+
+
+def _load_checkpoint_state():
+    """读取已处理的 (日期|档位|时点) 集合，避免重复检测/重复推送。
+    同一时刻可能同时属于 5 分钟档和 15 分钟档（如 09:45、10:00），
+    故去重键含档位，两档各自独立处理一次。"""
+    done = set()
+    if CHECKPOINT_STATE.exists():
+        try:
+            with CHECKPOINT_STATE.open(encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    key = f"{r.get('日期','')}|{r.get('档位','')}|{r.get('时点','')}"
+                    if r.get("日期") and r.get("时点"):
+                        done.add(key)
+        except Exception as e:
+            print(f"[盘中记录] 读取状态文件失败: {e}")
+    return done
+
+
+def _mark_checkpoint_done(date, checkpoint, grade, trigger, hit_count):
+    """把已处理的时点追加到状态文件（持久化，跨云端 run 去重）。"""
+    CHECKPOINT_STATE.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not CHECKPOINT_STATE.exists() or CHECKPOINT_STATE.stat().st_size == 0
+    with CHECKPOINT_STATE.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["日期", "档位", "时点", "触发时间", "命中数"])
+        if write_header:
+            w.writeheader()
+        w.writerow({"日期": date, "档位": grade, "时点": checkpoint,
+                    "触发时间": trigger, "命中数": hit_count})
+
+
+def _fetch_p1300_price(code, plate, date_str):
+    """取个股当日 13:00 分时价（元）——下午 15 分钟档的基准。"""
+    pre = _tx_prefix(code, plate)
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={pre}{code}"
+    d = _http_get_json(url)
+    if not d:
+        return None
+    node = d.get("data", {}).get(f"{pre}{code}", {}).get("data")
+    if not isinstance(node, dict) or str(node.get("date")) != date_str.replace("-", ""):
+        return None
+    for row in (node.get("data") or []):
+        parts = str(row).split()
+        if len(parts) >= 2 and parts[0] == "1300":
+            return _num(parts[1])
+    return None
+
+
+def _fetch_rich(code, plate):
+    """腾讯 qt 实时接口全量字段：现价/开盘价/涨幅/量比/换手/成交额/振幅/涨速/PE/PB/市值等。
+    返回 dict；失败返回 None。字段索引见调研（qt.gtimg.cn）。"""
+    pre = _tx_prefix(code, plate)
+    text = _http_get_text(f"https://qt.gtimg.cn/q={pre}{code}")
+    if not text:
+        return None
+    m = re.search(r'"([^"]*)"', text)
+    if not m:
+        return None
+    f = m.group(1).split("~")
+    if len(f) < 50:
+        return None
+    return {
+        "name": f[1], "price": _num(f[3]), "prev_close": _num(f[4]),
+        "open": _num(f[5]),                       # 开盘价（9:25竞价）→ 上午/下午5分钟档基准
+        "pct": _num(f[32]), "high": _num(f[33]), "low": _num(f[34]),
+        "amount_wan": _num(f[37]),                # 成交额(万)
+        "turnover": _num(f[38]),                  # 换手率(%)
+        "pe_ttm": _num(f[39]),                    # 市盈率TTM
+        "amplitude": _num(f[43]),                 # 振幅(%)
+        "float_mv": _num(f[44]),                  # 流通市值(亿)
+        "total_mv": _num(f[45]),                  # 总市值(亿)
+        "pb": _num(f[46]),                        # 市净率
+        "vol_ratio": _num(f[49]),                 # 量比
+        "speed": _num(f[56]),                     # 涨速(%)
+    }
+
+
+def _em_secid(code, plate):
+    """东财 secid：沪市 1.xxxxxx，深市 0.xxxxxx。"""
+    p = plate or ""
+    if ("上交所" in p) or ("沪" in p) or ("科创" in p):
+        return f"1.{code}"
+    return f"0.{code}"
+
+
+def _fetch_em_extra(code, plate):
+    """东方财富扩展数据：主力净流入(元)/净占比/行业/概念题材。
+    三个公开接口，任一失败仅对应字段留空，绝不影响主流程。
+      · 资金流 ulist.np：f62 主力净流入(元)、f184 主力净占比(%)
+      · 行业   stock/get：f127 行业、f128 地域
+      · 概念   slist/get：所属板块列表，取"概念"类（剔除地域/指数/风格标签）
+    返回 dict：{'main_in':..,'main_pct':..,'industry':..,'concepts':..}
+    """
+    out = {"main_in": "", "main_pct": "", "industry": "", "concepts": ""}
+    secid = _em_secid(code, plate)
+    # 1) 资金流
+    try:
+        d = _http_get_json(
+            "https://push2.eastmoney.com/api/qt/ulist.np/get",
+            params={"fltt": 2, "secids": secid,
+                    "fields": "f12,f14,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87"},
+            timeout=5.0, retries=1)
+        diff = ((d or {}).get("data") or {}).get("diff") or []
+        if diff:
+            x = diff[0]
+            mi = _num(x.get("f62"))
+            if mi is not None:
+                out["main_in"] = round(mi / 10000, 0)  # 元→万元
+            mp = _num(x.get("f184"))
+            if mp is not None:
+                out["main_pct"] = mp
+    except Exception as e:
+        print(f"[东财] {code} 资金流获取失败: {type(e).__name__}")
+    # 2) 行业 + 地域
+    try:
+        d = _http_get_json(
+            "https://push2.eastmoney.com/api/qt/stock/get",
+            params={"secid": secid, "fields": "f43,f57,f58,f127,f128", "fltt": 2},
+            timeout=5.0, retries=1)
+        data = (d or {}).get("data") or {}
+        out["industry"] = data.get("f127") or ""
+        region = data.get("f128") or ""
+    except Exception as e:
+        region = ""
+        print(f"[东财] {code} 行业获取失败: {type(e).__name__}")
+    # 3) 概念题材：取所属板块，剔除地域/指数/风格类
+    try:
+        d = _http_get_json(
+            "https://push2.eastmoney.com/api/qt/slist/get",
+            params={"spt": 3, "fltt": 2, "invt": 2,
+                    "fields": "f12,f13,f14,f3", "secid": secid,
+                    "pn": 1, "np": 1, "pz": 50},
+            timeout=5.0, retries=1)
+        diff = ((d or {}).get("data") or {}).get("diff") or []
+        skip_kw = ("板块", "特区", "自贸", "地区", "股通", "指数", "R", "HS300", "MSCI",
+                   "富时", "标普", "重仓", "融资融券", "机构", "基金", "保险", "价值股",
+                   "大盘", "低市净率", "低市盈率", "破净", "长期", "风险提示", "风格", "股东户数")
+        concepts = []
+        for b in diff:
+            nm = b.get("f14") or ""
+            if not nm or nm == out.get("industry") or nm == region:
+                continue
+            if any(k in nm for k in skip_kw):
+                continue
+            concepts.append(nm)
+        out["concepts"] = "/".join(concepts[:4])  # 最多4个，避免过长
+    except Exception as e:
+        print(f"[东财] {code} 概念获取失败: {type(e).__name__}")
+    return out
+
+
+def _fetch_baseline(baseline_type, rich, code, plate, date_str):
+    """按基准类型返回 (基准价, 基准来源说明)。"""
+    if baseline_type == "开盘价":
+        return (rich or {}).get("open"), "开盘价"
+    if baseline_type == "13:00价":
+        return _fetch_p1300_price(code, plate, date_str), "13:00价"
+    return None, baseline_type
+
+
+def _hit_tag(checkpoint, grade):
+    """入选时点明细标签：'09:45(5分)' / '10:00(15分)'。"""
+    return f"{checkpoint}({'5分' if grade == '5分钟档' else '15分'})"
+
+
+def _process_one_checkpoint(rows, now, checkpoint, baseline_type, grade, trigger):
+    """处理单个检测时点：对比基准价 → 聚合进入选池 + 写流水 + 标记去重。
+    返回 (hits_count, details)。"""
+    date_str = now.strftime("%Y-%m-%d")
+    done = _load_checkpoint_state()
+    key = f"{date_str}|{grade}|{checkpoint}"
+    if key in done:
+        print(f"[盘中记录] {date_str} {grade} {checkpoint} 本时点已处理，跳过（去重）")
+        return 0, []
+
+    pool = load_records()  # list[dict]
+    pool_idx = {f"{r.get('代码')}|{r.get('记录日期')}": r for r in pool}
+    details = []
+    hits = []
+    for m in rows:
+        code = (m.get("代码") or "").strip()
+        if not code:
+            continue
+        plate = m.get("上市板块", "")
+        rich = None
+        try:
+            rich = _fetch_rich(code, plate)
+        except Exception as e:
+            print(f"[盘中记录] {code} 实时行情获取失败: {e}")
+        em = _fetch_em_extra(code, plate)   # 主力净流入/行业/题材（失败留空，不影响主流程）
+        base, base_src = _fetch_baseline(baseline_type, rich, code, plate, date_str)
+        cur = (rich or {}).get("price")
+        if not base or base <= 0 or not cur or cur <= 0 or cur <= base:
+            continue  # 核心条件：当前价必须高于基准价
+        higher_pct = round((cur - base) / base * 100, 2)
+        pct = (rich or {}).get("pct")
+        pct = pct if pct is not None else m.get("涨跌幅(%)", "")
+        tag = _hit_tag(checkpoint, grade)
+        hits.append((code, m, plate, rich, em, base, base_src, cur, higher_pct, pct, tag))
+        details.append({
+            "记录日期": date_str, "触发时间": trigger, "检测档位": grade,
+            "对比基准": base_src, "基准价(元)": base,
+            "代码": code, "名称": m.get("名称", ""),
+            "当日涨幅(%)": pct, "当前价(元)": cur, "高于基准(%)": higher_pct,
+        })
+
+    # 聚合进入选池（代码+日期 唯一）
+    for code, m, plate, rich, em, base, base_src, cur, higher_pct, pct, tag in hits:
+        idx = f"{code}|{date_str}"
+        r = pool_idx.get(idx)
+        if r is None:
+            r = {
+                "代码": code, "名称": m.get("名称", ""), "上市板块": plate,
+                "记录日期": date_str, "入选次数": "0", "入选时点明细": "",
+                "首次入选时间": trigger, "最近入选时间": trigger,
+            }
+            pool_idx[idx] = r
+        r["入选次数"] = str(int(r.get("入选次数", "0") or 0) + 1)
+        pts = [p for p in (r.get("入选时点明细") or "").split(";") if p]
+        pts.append(tag)
+        r["入选时点明细"] = ";".join(pts)
+        r["最近入选时间"] = trigger
+        # 刷新行情快照 + 分类字段（按重要度排序的列）
+        r["当前价(元)"] = cur
+        r["当日涨幅(%)"] = pct
+        r["对比基准"] = base_src
+        r["基准价(元)"] = base
+        r["高于基准(%)"] = higher_pct
+        r["量比"] = (rich or {}).get("vol_ratio") if (rich or {}).get("vol_ratio") is not None else m.get("量比", "")
+        r["换手率(%)"] = (rich or {}).get("turnover") if (rich or {}).get("turnover") is not None else m.get("换手率(%)", "")
+        r["成交额(万)"] = (rich or {}).get("amount_wan", "")
+        r["振幅(%)"] = (rich or {}).get("amplitude", "")
+        r["涨速(%)"] = (rich or {}).get("speed", "")
+        r["主力净流入(万)"] = em.get("main_in", "")
+        r["主力净占比(%)"] = em.get("main_pct", "")
+        r["所属行业"] = em.get("industry", "")
+        r["概念题材"] = em.get("concepts", "")
+        r["MACD"] = m.get("MACD", "")
+        r["15分钟MACD"] = m.get("15分钟MACD", "")
+        r["市盈率TTM"] = (rich or {}).get("pe_ttm", "")
+        r["市净率"] = (rich or {}).get("pb", "")
+        r["流通市值(亿)"] = (rich or {}).get("float_mv", "")
+        r["总市值(亿)"] = (rich or {}).get("total_mv", "")
+
+    if hits:
+        _write_records(list(pool_idx.values()))
+        _append_details(details)
+    _mark_checkpoint_done(date_str, checkpoint, grade, trigger, len(hits))
+    print(f"[盘中记录] {date_str} {grade} {checkpoint} 命中 {len(hits)} 只，已聚合入选池")
+    return len(hits), details
+
+
+def record_checkpoint(rows, now, force=False):
+    """在每个检测时点对比基准价，命中则聚合进"入选池"并推送飞书。
+
+    · 同一时刻若同时命中 5 分钟档与 15 分钟档，分别处理、分别去重、分别推送。
+    · 入选池按 (代码+日期) 聚合：次数累计、时点明细追加、字段刷新。
+    """
+    matched = match_checkpoint(now)
+    if not matched:
+        return
+    date_str = now.strftime("%Y-%m-%d")
+    all_details = []
+    for checkpoint, baseline_type, grade, trigger in matched:
+        cnt, details = _process_one_checkpoint(
+            rows, now, checkpoint, baseline_type, grade, trigger)
+        all_details.extend(details)
+        if details:
+            push_feishu_records(details, date_str, checkpoint, grade)
+
+
+def _write_records(records):
+    """整表覆盖写入入选池 RECORD_CSV（按日期+代码排序）。"""
+    RECORD_CSV.parent.mkdir(parents=True, exist_ok=True)
+    with RECORD_CSV.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=RECORD_COLS, extrasaction="ignore")
+        w.writeheader()
+        for r in sorted(records, key=lambda x: (x.get("记录日期", ""), x.get("代码", ""))):
+            w.writerow(r)
+
+
+def _append_details(details):
+    """追加命中流水明细到 DETAIL_CSV。"""
+    DETAIL_CSV.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not DETAIL_CSV.exists() or DETAIL_CSV.stat().st_size == 0
+    with DETAIL_CSV.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=DETAIL_COLS, extrasaction="ignore")
+        if write_header:
+            w.writeheader()
+        for r in details:
+            w.writerow(r)
+
+
+def load_records():
+    """读取入选池（旧->新）。"""
+    out = []
+    if RECORD_CSV.exists():
+        try:
+            with RECORD_CSV.open(encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    if r.get("代码"):
+                        out.append(r)
+        except Exception as e:
+            print(f"[盘中记录] 读取记录文件失败: {e}")
+    return out
+
+
+def push_feishu_records(records, date_str, checkpoint, grade):
+    """把本时点的命中记录推送到飞书：msg_type=text，一行一只（名称+涨幅），不折叠。
+
+    走环境变量 FEISHU_WEBHOOK；若配置了 FEISHU_SECRET 则带 HMAC 签名。
+    即使 0 命中也发一条"本时点无命中"的简短播报，便于确认监控在跑。
+    """
+    import base64 as _b64
+    import hashlib as _hl
+    import hmac as _hm
+    import time as _t
+    import urllib.request as _ur
+
+    webhook = (os.environ.get("FEISHU_WEBHOOK") or "").strip()
+    if not webhook:
+        print("[飞书] 未配置 FEISHU_WEBHOOK，跳过推送")
+        return
+    # 组装纯文本：标题 + 每行一只"名称 +涨幅"，不折叠
+    base_label = records[0].get("对比基准", "基准") if records else "基准"
+    lines = [f"【盘中对比记录】{date_str} {checkpoint}（{grade}·高于{base_label}）"]
+    if records:
+        lines.append(f"入选 {len(records)} 只：")
+        for r in records:
+            name = r.get("名称") or r.get("代码", "")
+            pct = r.get("当日涨幅(%)", "")
+            pct_s = f"+{pct}%" if (pct not in (None, "", "-") and not str(pct).startswith("-")) \
+                    else (f"{pct}%" if pct not in (None, "", "-") else "—")
+            lines.append(f"{name}  {pct_s}")
+    else:
+        lines.append("本时点无符合条件的标的。")
+    text = "\n".join(lines)
+    payload = {"msg_type": "text", "content": {"text": text}}
+    secret = (os.environ.get("FEISHU_SECRET") or "").strip()
+    if secret:
+        ts = str(int(_t.time()))
+        sign = _b64.b64encode(
+            _hm.new(f"{ts}\n{secret}".encode(), b"", _hl.sha256).digest()
+        ).decode()
+        payload["timestamp"] = ts
+        payload["sign"] = sign
+    try:
+        req = _ur.Request(
+            webhook,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _ur.urlopen(req, timeout=15) as resp:
+            result = resp.read().decode("utf-8", "replace")
+        print(f"[飞书] 已推送 {date_str} {checkpoint}: {result[:120]}")
+    except Exception as e:
+        print(f"[飞书] 推送失败: {type(e).__name__}: {e}")
+
+
+def _load_t1_map():
+    """从观察池 CSV 读取 T+1 表现，返回 {(代码, 首次入选日期): 行dict}。
+    用于把次日表现关联到入选池记录页展示（不影响 RECORD_CSV 结构）。"""
+    t1 = {}
+    try:
+        if MASTER_CSV.exists():
+            with MASTER_CSV.open(encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    code = (r.get("代码") or "").strip()
+                    d = (r.get("首次入选日期") or "").strip()
+                    if code and d:
+                        t1[(code, d)] = r
+    except Exception as e:
+        print(f"[记录页] 读取 T+1 数据失败: {e}")
+    return t1
+
+
+# 页面列分组：类别按判断重要度排序；浅色底 + 深色字（避免白字看不清）
+PAGE_GROUPS = [
+    ("基础", ["代码", "名称", "上市板块", "记录日期"], "pg-base"),
+    ("入选统计", ["入选次数", "首次入选时间", "最近入选时间", "入选时点明细"], "pg-stat"),
+    ("价格对比", ["现价(元)", "当日涨幅(%)", "对比基准", "基准价(元)", "高于基准(%)"], "pg-price"),
+    ("次日表现", ["次日收盘(%)", "次日收盘价(元)", "次日最高(%)", "策略收益(%)", "跟踪状态"], "pg-t1"),
+    ("资金", ["主力净流入(万)", "主力净占比(%)"], "pg-money"),
+    ("量能", ["量比", "换手率(%)", "成交额(万)"], "pg-vol"),
+    ("弹性", ["振幅(%)", "涨速(%)"], "pg-elas"),
+    ("趋势", ["MACD", "15分钟MACD"], "pg-trend"),
+    ("题材", ["所属行业", "概念题材"], "pg-theme"),
+    ("估值", ["市盈率TTM", "市净率", "流通市值(亿)", "总市值(亿)"], "pg-val"),
+]
+# 页面展示名映射（CSV 列名 -> 友好的页面列名）
+HEADER_LABEL = {"当前价(元)": "现价(元)"}
+
+
+def _page_value(r, col, t1row):
+    """取单元格显示值：普通列取记录，T+1 列从关联行取。"""
+    if col == "现价(元)":
+        return r.get("当前价(元)", "")
+    if col == "次日收盘(%)":
+        return (t1row or {}).get("次日_收盘涨跌幅", "")
+    if col == "次日收盘价(元)":
+        pct = _num((t1row or {}).get("次日_收盘涨跌幅"))
+        base = _num((t1row or {}).get("入选价(元)"))
+        if pct is not None and base is not None:
+            return round(base * (1 + pct / 100), 2)
+        return (t1row or {}).get("次日_收盘价", "")
+    if col == "次日最高(%)":
+        return (t1row or {}).get("次日_最高涨跌幅", "")
+    if col == "策略收益(%)":
+        return (t1row or {}).get("策略收益_次日收盘(%)", "")
+    if col == "跟踪状态":
+        return (t1row or {}).get("次日_跟踪状态", "")
+    return r.get(col, "")
+
+
+def render_record_html():
+    """入选池主页面：统计卡片 + 日期追踪切换器 + 分类表格。
+    每只标的一天一行，累计入选次数、记录全部命中时点；关联展示 T+1 次日表现。
+    修复白字对比度、去掉敏感字样、页面互跳、现价每次检测刷新。"""
+    records = load_records()
+    if not records:
+        return
+    t1_map = _load_t1_map()
+
+    by_date = {}
+    for r in records:
+        by_date.setdefault(r.get("记录日期", "未知日期"), []).append(r)
+
+    total = len({f"{r.get('代码')}|{r.get('记录日期')}" for r in records})
+    total_hits = 0
+    for r in records:
+        try:
+            total_hits += int(r.get("入选次数", "0") or 0)
+        except (ValueError, TypeError):
+            pass
+    dates = sorted(by_date.keys(), reverse=True)
+    latest_date = dates[0] if dates else "-"
+    latest_rows = by_date.get(latest_date, [])
+
+    def _f(v):
+        try:
+            return float(str(v).replace("%", ""))
+        except (ValueError, TypeError):
+            return -1e9
+
+    top = sorted(latest_rows, key=lambda x: _f(x.get("当日涨幅(%)")), reverse=True)
+    top_name = top[0].get("名称", "-") if top else "-"
+    top_pct = top[0].get("当日涨幅(%)", "-") if top else "-"
+
+    # 表头分组行 + 子列行
+    n = sum(len(cols) for _, cols, _ in PAGE_GROUPS)
+    grp_header_html = "".join(
+        f'<th colspan="{len(cols)}" class="{cls}">{gname}</th>'
+        for gname, cols, cls in PAGE_GROUPS)
+    sub_header_html = "".join(
+        f'<th class="{cls}">{_esc(HEADER_LABEL.get(c, c))}</th>'
+        for _, cols, cls in PAGE_GROUPS for c in cols)
+
+    body = []
+    for d in dates:
+        grp = sorted(by_date[d],
+                     key=lambda x: (x.get("最近入选时间", ""), x.get("代码", "")),
+                     reverse=True)
+        day_hits = sum(int(r.get("入选次数", "0") or 0)
+                       for r in grp if str(r.get("入选次数", "")).isdigit())
+        t1_done = sum(1 for r in grp
+                      if (t1_map.get((r.get("代码"), d)) or {}).get("次日_跟踪状态")
+                      in ("已跟踪", "已补抓"))
+        body.append(
+            f'<tr class="date-row" data-date="{_esc(d)}"><td colspan="{n}">'
+            f'<span class="cal">📅</span> {_esc(d)}'
+            f'<span class="day-stat">{len(grp)} 个 · 入选 {day_hits} 次 · '
+            f'次日已跟踪 {t1_done}</span></td></tr>')
+        for r in grp:
+            t1row = t1_map.get((r.get("代码"), d), {})
+            cells = []
+            for _, cols, cls in PAGE_GROUPS:
+                for c in cols:
+                    raw = "" if _page_value(r, c, t1row) is None else str(_page_value(r, c, t1row))
+                    # 入选时间只显示时分秒（去掉日期）
+                    if c in ("首次入选时间", "最近入选时间") and len(raw) >= 8:
+                        raw = raw[-8:]
+                    if c == "名称":
+                        href, text = _quote_link(r.get("代码"), raw)
+                        cells.append(
+                            f'<td><a href="{href}" target="_blank" rel="noopener">{_esc(text)}</a></td>'
+                            if href else f"<td>{_esc(text)}</td>")
+                    elif c == "入选次数":
+                        cells.append(f'<td><span class="badge">{_esc(raw)}</span></td>')
+                    elif c in ("高于基准(%)", "当日涨幅(%)", "涨速(%)", "振幅(%)",
+                               "次日收盘(%)", "次日最高(%)", "策略收益(%)"):
+                        cls2 = "up" if raw and not raw.startswith("-") else "down"
+                        cells.append(f'<td class="{cls2}">{_esc(raw)}</td>')
+                    elif c == "入选时点明细":
+                        tags = "".join(f'<span class="tp">{_esc(t)}</span>'
+                                       for t in raw.split(";") if t)
+                        cells.append(f'<td class="tp-cell">{tags}</td>')
+                    elif c == "跟踪状态":
+                        st = {"已跟踪": "st-done", "已补抓": "st-done", "跟踪中": "st-ing",
+                              "T+1停牌": "st-stop", "已过期": "st-exp"}.get(raw, "")
+                        cells.append(f'<td><span class="status {st}">{_esc(raw)}</span></td>' if st
+                                     else f"<td>{_esc(raw)}</td>")
+                    else:
+                        cells.append(f"<td>{_esc(raw)}</td>")
+            body.append(f'<tr class="data-row" data-date="{_esc(d)}">{"".join(cells)}</tr>')
+
+    date_btns = "".join(
+        f'<button class="dbtn" data-d="{_esc(d)}">{_esc(d)}</button>'
+        for d in dates)
+    date_btns = f'<button class="dbtn active" data-d="all">全部</button>' + date_btns
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>盘中对比记录 · 入选池</title>
+<style>
+:root {{
+  --red:#d1242f; --green:#1a7f37; --ink:#1f2328; --sub:#656d76;
+  --line:#d8dee4; --card:#fff; --accent:#0969da;
+}}
+* {{ box-sizing:border-box; }}
+body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+       margin:0; color:var(--ink); background:linear-gradient(180deg,#f0f4f9 0,#f6f8fa 220px); }}
+.header {{ padding:22px 20px 6px; max-width:1600px; margin:0 auto; }}
+.header h1 {{ font-size:23px; margin:0 0 6px; letter-spacing:.3px; }}
+.header .rule {{ color:var(--sub); font-size:12.5px; line-height:1.7; }}
+.cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+          gap:12px; max-width:1600px; margin:16px auto; padding:0 20px; }}
+.card {{ background:var(--card); border:1px solid var(--line); border-radius:12px;
+         padding:14px 16px; box-shadow:0 1px 3px rgba(27,31,36,.06); }}
+.card .k {{ color:var(--sub); font-size:12px; }}
+.card .v {{ font-size:24px; font-weight:700; margin-top:4px; }}
+.card.hl .v {{ color:var(--red); }}
+.nav {{ position:fixed; top:16px; right:18px; z-index:20; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }}
+.nav a {{ background:#fff; color:var(--accent); border:1px solid var(--accent);
+          text-decoration:none; padding:8px 12px; border-radius:8px; font-size:12.5px;
+          font-weight:600; box-shadow:0 1px 4px rgba(0,0,0,.08); }}
+.nav a.on {{ background:var(--accent); color:#fff; }}
+.nav a.alt {{ color:var(--red); border-color:var(--red); }}
+.toolbar {{ max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
+.toolbar input {{ flex:1; min-width:200px; padding:9px 12px; border:1px solid var(--line);
+                  border-radius:8px; font-size:13px; }}
+.dates {{ max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }}
+.dates .lbl {{ color:var(--sub); font-size:12.5px; margin-right:4px; }}
+.dbtn {{ background:#fff; border:1px solid var(--line); color:#424a53; padding:5px 11px;
+         border-radius:16px; font-size:12px; cursor:pointer; }}
+.dbtn:hover {{ border-color:var(--accent); color:var(--accent); }}
+.dbtn.active {{ background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }}
+.wrap {{ max-width:1600px; margin:0 auto; padding:0 20px 40px; overflow-x:auto; }}
+table {{ border-collapse:separate; border-spacing:0; white-space:nowrap; font-size:12.5px;
+         background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }}
+th,td {{ border-bottom:1px solid var(--line); border-right:1px solid #eef1f4;
+         padding:7px 10px; text-align:left; }}
+th {{ font-weight:600; }}
+.group-row th {{ text-align:center; font-size:12px; letter-spacing:1px; padding:8px 10px; }}
+.head-row th {{ background:#f6f8fa; font-size:11px; color:#424a53; padding:6px 10px; }}
+/* 浅色底 + 深色字，杜绝白字看不清 */
+.pg-base {{ background:#eaeef2; color:#24292f; }}
+.pg-stat {{ background:#efe6ff; color:#6639ba; }}
+.pg-price {{ background:#ddf0ff; color:#0550ae; }}
+.pg-t1 {{ background:#ffe8d6; color:#9a4b00; }}
+.pg-money {{ background:#f3d9f0; color:#8c1a6e; }}
+.pg-vol {{ background:#daf3dd; color:#116329; }}
+.pg-elas {{ background:#fff1c9; color:#7a5600; }}
+.pg-trend {{ background:#ffe0e3; color:#a40e26; }}
+.pg-theme {{ background:#e0e9ff; color:#2a4a9e; }}
+.pg-val {{ background:#e7eaee; color:#424a53; }}
+.date-row td {{ background:#fff8e6; font-weight:700; font-size:14px; color:#9a6700; }}
+.cal {{ margin-right:4px; }}
+.day-stat {{ float:right; font-weight:500; font-size:12px; color:#b08800; }}
+tbody tr.data-row:nth-child(even) {{ background:#fafbfc; }}
+tbody tr.data-row:hover td {{ background:#d0e7ff; }}
+td.up {{ color:var(--red); font-weight:600; }}
+td.down {{ color:var(--green); font-weight:600; }}
+.badge {{ display:inline-block; min-width:22px; text-align:center; background:#efe6ff; color:#6639ba;
+          border-radius:10px; padding:1px 7px; font-size:11px; font-weight:700; }}
+.status {{ display:inline-block; border-radius:5px; padding:1px 6px; font-size:11px; }}
+.st-done {{ background:#daf3dd; color:#116329; }}
+.st-ing {{ background:#ddf0ff; color:#0550ae; }}
+.st-stop {{ background:#fff1c9; color:#7a5600; }}
+.st-exp {{ background:#eaeef2; color:#57606a; }}
+.tp-cell {{ min-width:360px; max-width:640px; white-space:normal; line-height:1.5; }}
+.tp {{ display:inline-block; background:#eef4ff; color:#0550ae; border:1px solid #d0e7ff;
+       border-radius:5px; padding:0 5px; margin:1px 2px 1px 0; font-size:10.5px; }}
+td a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
+td a:hover {{ text-decoration:underline; }}
+.pager {{ display:flex; gap:10px; justify-content:center; align-items:center; padding:14px 20px 0; flex-wrap:wrap; }}
+.pbtn {{ background:#fff; border:1px solid var(--line); border-radius:8px; padding:7px 14px; font-size:13px; cursor:pointer; color:var(--accent); }}
+.pbtn:disabled {{ opacity:.45; cursor:default; }}
+.pinfo {{ font-size:13px; color:var(--sub); }}
+.foot {{ max-width:1600px; margin:0 auto; padding:0 20px 30px; color:var(--sub); font-size:12px; line-height:1.8; }}
+.foot a {{ color:var(--accent); text-decoration:none; }}
+@media(max-width:640px){{ .header h1{{font-size:19px;}} .card .v{{font-size:20px;}} .nav{{position:static;justify-content:flex-start;padding:10px 16px 0;}} }}
+</style></head><body>
+<div class="nav">{_nav_html("record")}</div>
+<div class="header">
+  <h1>📈 盘中对比记录 · 入选池</h1>
+  <div class="rule">规则：涨幅2.5–5% · 量比&gt;1.2 · 换手5–10% · 市值50–200000亿 · MACD&gt;0且动能转强 ·
+  15分钟MACD&gt;0且动能转强 · 剔除ST/退市/科创/创业/北交。<br>
+  检测：上午 09:35–11:30 每5分钟、09:45–11:30 每15分钟（基准=开盘价）；
+  下午 13:05–15:00 每5分钟（基准=开盘价）、13:15–15:00 每15分钟（基准=13:00价）。
+  现价高于基准即入选，现价与涨幅每次检测自动刷新；累计次数记录全部命中时点。</div>
+</div>
+<div class="toolbar"><input id="q" placeholder="🔍 搜索代码 / 名称 / 板块…"></div>
+<div class="dates"><span class="lbl">日期回看：</span>{date_btns}</div>
+<div class="wrap"><table id="tbl">
+<thead>
+<tr class="group-row">{grp_header_html}</tr>
+<tr class="head-row">{sub_header_html}</tr>
+</thead>
+<tbody>
+{chr(10).join(body)}
+</tbody></table></div>
+<div class="pager" id="pager"></div>
+<div class="foot">数据由 GitHub Actions 自动生成，现价每 5 分钟刷新 · 完整数据见
+<a href="盘中对比记录_累计.csv">入选池数据</a> ·
+<a href="盘中命中明细_流水.csv">命中流水</a> ·
+<a href="观察池_累计.csv">总记录</a>（Excel 打开按列对齐）</div>
+<script>
+var q=document.getElementById('q'), tbl=document.getElementById('tbl');
+var activeDate='all', curPage=1, PAGE_SIZE=12;
+function renderPager(total){{
+  var box=document.getElementById('pager');
+  if(total<=1){{box.innerHTML='';return;}}
+  var h='<button class="pbtn" onclick="goPage(curPage-1)"'+(curPage<=1?' disabled':'')+'>‹ 上一页</button>';
+  h+='<span class="pinfo">第 '+curPage+' / '+total+' 页</span>';
+  h+='<button class="pbtn" onclick="goPage(curPage+1)"'+(curPage>=total?' disabled':'')+'>下一页 ›</button>';
+  box.innerHTML=h;
+}}
+function goPage(p){{ curPage=p; applyFilter(); window.scrollTo(0, document.querySelector('.wrap').offsetTop-70); }}
+function applyFilter(){{
+  var v=q.value.trim().toLowerCase();
+  var all=tbl.querySelectorAll('tbody tr');
+  all.forEach(function(tr){{tr.style.display='none';}});
+  var shown=[];
+  all.forEach(function(tr){{
+    if(!tr.classList.contains('data-row')) return;
+    var okDate=activeDate==='all'||tr.getAttribute('data-date')===activeDate;
+    var okText=!v||tr.textContent.toLowerCase().indexOf(v)>-1;
+    if(okDate&&okText) shown.push(tr);
+  }});
+  var total=Math.max(1,Math.ceil(shown.length/PAGE_SIZE));
+  if(curPage>total) curPage=total; if(curPage<1) curPage=1;
+  shown.slice((curPage-1)*PAGE_SIZE,curPage*PAGE_SIZE).forEach(function(tr){{tr.style.display='';}});
+  var last=null;
+  all.forEach(function(tr){{
+    if(tr.classList.contains('date-row')) last=tr;
+    else if(tr.classList.contains('data-row')&&tr.style.display!=='none'&&last) last.style.display='';
+  }});
+  renderPager(total);
+}}
+q.addEventListener('input',function(){{curPage=1;applyFilter();}});
+document.querySelectorAll('.dbtn').forEach(function(b){{
+  b.addEventListener('click',function(){{
+    document.querySelectorAll('.dbtn').forEach(function(x){{x.classList.remove('active');}});
+    b.classList.add('active'); activeDate=b.getAttribute('data-d'); curPage=1; applyFilter();
+  }});
+}});
+applyFilter();
+</script>
+{SMART_LINK_JS}
+</body></html>"""
+    RECORD_HTML.write_text(html, encoding="utf-8")
+    print(f"[记录页] 已生成 {RECORD_HTML.name}（{len(records)} 个标的，{len(dates)} 个交易日）")
+
+
+def render_15min_html():
+    """15分钟档入选专页：从命中流水筛出15分钟档，按「代码+日期」聚合，
+    展示方式与入选池一致（日期回看、搜索、分页、分类表头、双端跳转）。"""
+    details = []
+    if DETAIL_CSV.exists():
+        try:
+            with DETAIL_CSV.open(encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    if (r.get("检测档位") or "").strip() == "15分钟档":
+                        details.append(r)
+        except Exception as e:
+            print(f"[15分页] 读取命中流水失败: {e}")
+    if not details:
+        return
+
+    # 派生纯15分钟流水 CSV（Excel 可直接看每一次触发）
+    try:
+        DETAIL_15MIN_CSV.parent.mkdir(parents=True, exist_ok=True)
+        with DETAIL_15MIN_CSV.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=DETAIL_COLS, extrasaction="ignore")
+            w.writeheader()
+            for r in details:
+                w.writerow(r)
+    except Exception as e:
+        print(f"[15分页] 写流水CSV失败: {e}")
+
+    # 按 (代码, 记录日期) 聚合
+    agg = {}
+    for r in details:
+        code = (r.get("代码") or "").strip()
+        day = (r.get("记录日期") or "").strip() or "未知日期"
+        key = (code, day)
+        it = agg.get(key)
+        if it is None:
+            it = {
+                "代码": code, "名称": r.get("名称", ""), "记录日期": day,
+                "入选次数": 0, "时点": [], "最近入选时间": "", "基准集合": [],
+            }
+            agg[key] = it
+        it["入选次数"] += 1
+        tm = (r.get("触发时间") or "")[-8:]
+        it["时点"].append(tm[:5])  # 时点标签只保留时分，避免撑高行
+        it["最近入选时间"] = tm
+        bsrc = r.get("对比基准", "")
+        if bsrc and bsrc not in it["基准集合"]:
+            it["基准集合"].append(bsrc)
+        it["基准价(元)"] = r.get("基准价(元)", "")
+        it["现价(元)"] = r.get("当前价(元)", "")
+        it["当日涨幅(%)"] = r.get("当日涨幅(%)", "")
+        it["高于基准(%)"] = r.get("高于基准(%)", "")
+
+    # 从入选池关联题材（有则显示，无则留空）
+    theme = {}
+    if RECORD_CSV.exists():
+        try:
+            with RECORD_CSV.open(encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    theme[((r.get("代码") or "").strip(),
+                           (r.get("记录日期") or "").strip())] = r
+        except Exception:
+            pass
+
+    groups = [
+        ("基础", ["代码", "名称", "记录日期"], "pg-base"),
+        ("15分统计", ["入选次数", "入选时点明细", "最近入选时间"], "pg-stat"),
+        ("价格对比", ["现价(元)", "当日涨幅(%)", "对比基准", "基准价(元)", "高于基准(%)"], "pg-price"),
+        ("题材", ["所属行业", "概念题材"], "pg-theme"),
+    ]
+    n = sum(len(cols) for _, cols, _ in groups)
+    grp_head = "".join(f'<th colspan="{len(cols)}" class="{cls}">{gname}</th>'
+                       for gname, cols, cls in groups)
+    sub_head = "".join(f'<th class="{cls}">{c}</th>'
+                       for _, cols, cls in groups for c in cols)
+
+    by_date = {}
+    for (code, day), it in agg.items():
+        by_date.setdefault(day, []).append(it)
+    dates = sorted(by_date.keys(), reverse=True)
+
+    body = []
+    for d in dates:
+        grp = sorted(by_date[d], key=lambda x: (x.get("最近入选时间", ""),
+                                               x.get("代码", "")), reverse=True)
+        day_hits = sum(x["入选次数"] for x in grp)
+        body.append(
+            f'<tr class="date-row" data-date="{_esc(d)}"><td colspan="{n}">'
+            f'<span class="cal">📅</span> {_esc(d)}'
+            f'<span class="day-stat">{len(grp)} 个 · 15分入选 {day_hits} 次</span></td></tr>')
+        for it in grp:
+            trow = theme.get((it["代码"], d), {})
+            cells = []
+            for _, cols, cls in groups:
+                for c in cols:
+                    if c == "入选时点明细":
+                        tags = "".join(f'<span class="tp">{_esc(t)}</span>' for t in it["时点"])
+                        cells.append(f'<td class="tp-cell">{tags}</td>')
+                        continue
+                    if c == "对比基准":
+                        raw = ";".join(it["基准集合"])
+                    else:
+                        raw = trow.get(c, "") if c in ("所属行业", "概念题材") else it.get(c, "")
+                    if c == "名称":
+                        href, text = _quote_link(it["代码"], raw)
+                        cells.append(
+                            f'<td><a href="{href}" target="_blank" rel="noopener">{_esc(text)}</a></td>'
+                            if href else f"<td>{_esc(text)}</td>")
+                    elif c == "入选次数":
+                        cells.append(f'<td><span class="badge">{_esc(raw)}</span></td>')
+                    elif c in ("高于基准(%)", "当日涨幅(%)"):
+                        cls2 = "up" if raw and not str(raw).startswith("-") else "down"
+                        cells.append(f'<td class="{cls2}">{_esc(raw)}</td>')
+                    else:
+                        cells.append(f"<td>{_esc(raw)}</td>")
+            body.append(f'<tr class="data-row" data-date="{_esc(d)}">{"".join(cells)}</tr>')
+
+    date_btns = '<button class="dbtn active" data-d="all">全部</button>' + "".join(
+        f'<button class="dbtn" data-d="{_esc(d)}">{_esc(d)}</button>' for d in dates)
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>15分钟入选 · 专页</title>
+<style>
+:root {{
+  --red:#d1242f; --green:#1a7f37; --ink:#1f2328; --sub:#656d76;
+  --line:#d8dee4; --card:#fff; --accent:#0969da;
+}}
+* {{ box-sizing:border-box; }}
+body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+       margin:0; color:var(--ink); background:linear-gradient(180deg,#f0f4f9 0,#f6f8fa 220px); }}
+.header {{ padding:22px 20px 6px; max-width:1600px; margin:0 auto; }}
+.header h1 {{ font-size:23px; margin:0 0 6px; letter-spacing:.3px; }}
+.header .rule {{ color:var(--sub); font-size:12.5px; line-height:1.7; }}
+.nav {{ position:fixed; top:16px; right:18px; z-index:20; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }}
+.nav a {{ background:#fff; color:var(--accent); border:1px solid var(--accent);
+          text-decoration:none; padding:8px 12px; border-radius:8px; font-size:12.5px;
+          font-weight:600; box-shadow:0 1px 4px rgba(0,0,0,.08); }}
+.nav a.on {{ background:var(--accent); color:#fff; }}
+.nav a.alt {{ color:var(--red); border-color:var(--red); }}
+.toolbar {{ max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
+.toolbar input {{ flex:1; min-width:200px; padding:9px 12px; border:1px solid var(--line);
+                  border-radius:8px; font-size:13px; }}
+.dates {{ max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }}
+.dates .lbl {{ color:var(--sub); font-size:12.5px; margin-right:4px; }}
+.dbtn {{ background:#fff; border:1px solid var(--line); color:#424a53; padding:5px 11px;
+         border-radius:16px; font-size:12px; cursor:pointer; }}
+.dbtn:hover {{ border-color:var(--accent); color:var(--accent); }}
+.dbtn.active {{ background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }}
+.wrap {{ max-width:1600px; margin:0 auto; padding:0 20px 40px; overflow-x:auto; }}
+table {{ border-collapse:separate; border-spacing:0; white-space:nowrap; font-size:12.5px;
+         background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }}
+th,td {{ border-bottom:1px solid var(--line); border-right:1px solid #eef1f4; padding:7px 10px; text-align:left; }}
+th {{ font-weight:600; }}
+.group-row th {{ text-align:center; font-size:12px; letter-spacing:1px; padding:8px 10px; }}
+.head-row th {{ background:#f6f8fa; font-size:11px; color:#424a53; padding:6px 10px; }}
+.pg-base {{ background:#eaeef2; color:#24292f; }}
+.pg-stat {{ background:#efe6ff; color:#6639ba; }}
+.pg-price {{ background:#ddf0ff; color:#0550ae; }}
+.pg-theme {{ background:#e0e9ff; color:#2a4a9e; }}
+.date-row td {{ background:#fff8e6; font-weight:700; font-size:14px; color:#9a6700; }}
+.cal {{ margin-right:4px; }}
+.day-stat {{ float:right; font-weight:500; font-size:12px; color:#b08800; }}
+tbody tr.data-row:nth-child(even) {{ background:#fafbfc; }}
+tbody tr.data-row:hover td {{ background:#d0e7ff; }}
+td.up {{ color:var(--red); font-weight:600; }}
+td.down {{ color:var(--green); font-weight:600; }}
+.badge {{ display:inline-block; min-width:22px; text-align:center; background:#efe6ff; color:#6639ba;
+          border-radius:10px; padding:1px 7px; font-size:11px; font-weight:700; }}
+.tp-cell {{ min-width:360px; max-width:640px; white-space:normal; line-height:1.5; }}
+.tp {{ display:inline-block; background:#eef4ff; color:#0550ae; border:1px solid #d0e7ff;
+       border-radius:5px; padding:0 5px; margin:1px 2px 1px 0; font-size:10.5px; }}
+td a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
+td a:hover {{ text-decoration:underline; }}
+.pager {{ display:flex; gap:10px; justify-content:center; align-items:center; padding:14px 20px 0; flex-wrap:wrap; }}
+.pbtn {{ background:#fff; border:1px solid var(--line); border-radius:8px; padding:7px 14px; font-size:13px; cursor:pointer; color:var(--accent); }}
+.pbtn:disabled {{ opacity:.45; cursor:default; }}
+.pinfo {{ font-size:13px; color:var(--sub); }}
+.foot {{ max-width:1600px; margin:0 auto; padding:0 20px 30px; color:var(--sub); font-size:12px; line-height:1.8; }}
+.foot a {{ color:var(--accent); text-decoration:none; }}
+@media(max-width:640px){{ .header h1{{font-size:19px;}} .nav{{position:static;justify-content:flex-start;padding:10px 16px 0;}} }}
+</style></head><body>
+<div class="nav">{_nav_html("15min")}</div>
+<div class="header">
+  <h1>⏱ 15分钟档 · 入选记录</h1>
+  <div class="rule">上午 09:45–11:30 每15分钟（基准=开盘价）；下午 13:15–15:00 每15分钟（基准=13:00价）。
+  现价高于基准即入选。同一标的同一天按 15 分钟档命中次数累计，时点明细列出每次触发时间。<br>
+  想看每一次触发的原始流水，点右上角「命中流水」或页面底部「15分钟流水」。</div>
+</div>
+<div class="toolbar"><input id="q" placeholder="🔍 搜索代码 / 名称 / 题材…"></div>
+<div class="dates"><span class="lbl">日期回看：</span>{date_btns}</div>
+<div class="wrap"><table id="tbl">
+<thead>
+<tr class="group-row">{grp_head}</tr>
+<tr class="head-row">{sub_head}</tr>
+</thead>
+<tbody>
+{chr(10).join(body)}
+</tbody></table></div>
+<div class="pager" id="pager"></div>
+<div class="foot">数据由 GitHub Actions 自动生成 · 来源：命中流水（仅15分钟档） ·
+<a href="15分钟入选_流水.csv">15分钟流水</a> ·
+<a href="盘中命中明细_流水.csv">完整命中流水</a> ·
+<a href="盘中对比记录.html">入选池（5分钟+15分钟）</a></div>
+<script>
+var q=document.getElementById('q'), tbl=document.getElementById('tbl');
+var activeDate='all', curPage=1, PAGE_SIZE=12;
+function renderPager(total){{
+  var box=document.getElementById('pager');
+  if(total<=1){{box.innerHTML='';return;}}
+  var h='<button class="pbtn" onclick="goPage(curPage-1)"'+(curPage<=1?' disabled':'')+'>‹ 上一页</button>';
+  h+='<span class="pinfo">第 '+curPage+' / '+total+' 页</span>';
+  h+='<button class="pbtn" onclick="goPage(curPage+1)"'+(curPage>=total?' disabled':'')+'>下一页 ›</button>';
+  box.innerHTML=h;
+}}
+function goPage(p){{ curPage=p; applyFilter(); window.scrollTo(0, document.querySelector('.wrap').offsetTop-70); }}
+function applyFilter(){{
+  var v=q.value.trim().toLowerCase();
+  var all=tbl.querySelectorAll('tbody tr');
+  all.forEach(function(tr){{tr.style.display='none';}});
+  var shown=[];
+  all.forEach(function(tr){{
+    if(!tr.classList.contains('data-row')) return;
+    var okDate=activeDate==='all'||tr.getAttribute('data-date')===activeDate;
+    var okText=!v||tr.textContent.toLowerCase().indexOf(v)>-1;
+    if(okDate&&okText) shown.push(tr);
+  }});
+  var total=Math.max(1,Math.ceil(shown.length/PAGE_SIZE));
+  if(curPage>total) curPage=total; if(curPage<1) curPage=1;
+  shown.slice((curPage-1)*PAGE_SIZE,curPage*PAGE_SIZE).forEach(function(tr){{tr.style.display='';}});
+  var last=null;
+  all.forEach(function(tr){{
+    if(tr.classList.contains('date-row')) last=tr;
+    else if(tr.classList.contains('data-row')&&tr.style.display!=='none'&&last) last.style.display='';
+  }});
+  renderPager(total);
+}}
+q.addEventListener('input',function(){{curPage=1;applyFilter();}});
+document.querySelectorAll('.dbtn').forEach(function(b){{
+  b.addEventListener('click',function(){{
+    document.querySelectorAll('.dbtn').forEach(function(x){{x.classList.remove('active');}});
+    b.classList.add('active'); activeDate=b.getAttribute('data-d'); curPage=1; applyFilter();
+  }});
+}});
+applyFilter();
+</script>
+{SMART_LINK_JS}
+</body></html>"""
+    HTML_15MIN.write_text(html, encoding="utf-8")
+    print(f"[15分页] 已生成 {HTML_15MIN.name}（{len(agg)} 个标的，{len(dates)} 个交易日，{len(details)} 次命中）")
+
+
+def render_t1_html():
+    """T+1 次日追踪专页：从观察池读取 T+1 表现，按入选日期分组展示。"""
+    t1_map = _load_t1_map()
+    rows = [r for r in t1_map.values() if (r.get("次日_跟踪状态") or "") and (r.get("首次入选日期") or "")]
+    if not rows:
+        return
+    by_date = {}
+    for r in rows:
+        by_date.setdefault(r.get("首次入选日期", "未知"), []).append(r)
+    dates = sorted(by_date.keys(), reverse=True)
+
+    cols = ["代码", "名称", "入选价(元)", "入选时涨跌幅(%)", "次日_跟踪日期",
+            "次日_跟踪状态", "次日_开盘涨跌幅", "次日_午间涨跌幅", "次日_收盘涨跌幅",
+            "次日_收盘价(元)", "次日_最高涨跌幅", "次日_最低涨跌幅", "次日_形态",
+            "策略收益_次日收盘(%)", "策略收益_次日最高(%)", "策略收益_次日最低(%)"]
+    labels = [HEADER_LABEL.get(c, c.replace("次日_", "")) for c in cols]
+    head = "".join(f"<th>{_esc(x)}</th>" for x in labels)
+
+    def _f(v):
+        try:
+            return float(str(v).replace("%", ""))
+        except (ValueError, TypeError):
+            return -1e9
+
+    done = [r for r in rows if (r.get("次日_跟踪状态") or "") in ("已跟踪", "已补抓")]
+    avg_close = sum(_f(r.get("次日_收盘涨跌幅")) for r in done) / len(done) if done else 0
+    avg_strat = sum(_f(r.get("策略收益_次日收盘(%)")) for r in done) / len(done) if done else 0
+    win = sum(1 for r in done if _f(r.get("策略收益_次日收盘(%)")) > 0)
+    win_rate = round(win / len(done) * 100, 1) if done else 0
+
+    body = []
+    for d in dates:
+        grp = sorted(by_date[d], key=lambda x: x.get("代码", ""))
+        body.append(f'<tr class="date-row"><td colspan="{len(cols)}">📅 {_esc(d)}'
+                    f'<span class="day-stat">{len(grp)} 个</span></td></tr>')
+        for r in grp:
+            cells = []
+            for c in cols:
+                if c == "次日_收盘价(元)":
+                    pct = _num(r.get("次日_收盘涨跌幅"))
+                    base = _num(r.get("入选价(元)"))
+                    raw = "" if (pct is None or base is None) else str(round(base * (1 + pct / 100), 2))
+                else:
+                    raw = "" if r.get(c) is None else str(r.get(c))
+                href, text = _quote_link(r.get("代码"), raw) if c == "名称" else ("", raw)
+                if c == "名称" and href:
+                    cells.append(f'<td><a href="{href}" target="_blank" rel="noopener">{_esc(text)}</a></td>')
+                elif any(k in c for k in ("涨跌幅", "收益")):
+                    cls = "up" if raw and not raw.startswith("-") else "down"
+                    cells.append(f'<td class="{cls}">{_esc(raw)}</td>')
+                else:
+                    cells.append(f"<td>{_esc(raw)}</td>")
+            body.append(f'<tr class="data-row">{"".join(cells)}</tr>')
+
+    out = OUTPUT_DIR / "次日追踪.html"
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>次日追踪 · T+1</title><style>
+:root{{{{
+  --red:#d1242f; --green:#1a7f37; --ink:#1f2328; --sub:#656d76;
+  --line:#d8dee4; --card:#fff; --accent:#0969da;
+}}}}
+* {{ box-sizing:border-box; }}
+body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+       margin:0; color:var(--ink); background:linear-gradient(180deg,#f0f4f9 0,#f6f8fa 220px); }}
+.header {{ padding:22px 20px 6px; max-width:1600px; margin:0 auto; }}
+.header h1 {{ font-size:23px; margin:0 0 6px; letter-spacing:.3px; }}
+.header .rule {{ color:var(--sub); font-size:12.5px; line-height:1.7; }}
+.nav {{ position:fixed; top:16px; right:18px; z-index:20; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }}
+.nav a {{ background:#fff; color:var(--accent); border:1px solid var(--accent);
+          text-decoration:none; padding:8px 12px; border-radius:8px; font-size:12.5px;
+          font-weight:600; box-shadow:0 1px 4px rgba(0,0,0,.08); }}
+.nav a.on {{ background:var(--accent); color:#fff; }}
+.nav a.alt {{ color:var(--red); border-color:var(--red); }}
+.cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+          gap:12px; max-width:1600px; margin:16px auto; padding:0 20px; }}
+.card {{ background:var(--card); border:1px solid var(--line); border-radius:12px;
+         padding:14px 16px; box-shadow:0 1px 3px rgba(27,31,36,.06); }}
+.card .k {{ color:var(--sub); font-size:12px; }}
+.card .v {{ font-size:24px; font-weight:700; margin-top:4px; }}
+.wrap {{ max-width:1600px; margin:0 auto; padding:0 20px 40px; overflow-x:auto; }}
+table {{ border-collapse:separate; border-spacing:0; white-space:nowrap; font-size:12.5px;
+         background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }}
+th,td {{ border-bottom:1px solid var(--line); border-right:1px solid #eef1f4; padding:7px 10px; text-align:left; }}
+th {{ font-weight:600; background:#f6f8fa; }}
+.date-row td {{ background:#fff8e6; font-weight:700; font-size:14px; color:#9a6700; }}
+.day-stat {{ float:right; font-weight:500; font-size:12px; color:#b08800; }}
+tbody tr.data-row:nth-child(even) {{ background:#fafbfc; }}
+tbody tr:hover td {{ background:#d0e7ff; }}
+td.up {{ color:var(--red); font-weight:600; }}
+td.down {{ color:var(--green); font-weight:600; }}
+td a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
+td a:hover {{ text-decoration:underline; }}
+.pager {{ display:flex; gap:10px; justify-content:center; align-items:center; padding:14px 20px 0; flex-wrap:wrap; }}
+.pbtn {{ background:#fff; border:1px solid var(--line); border-radius:8px; padding:7px 14px; font-size:13px; cursor:pointer; color:var(--accent); }}
+.pbtn:disabled {{ opacity:.45; cursor:default; }}
+.pinfo {{ font-size:13px; color:var(--sub); }}
+.foot {{ max-width:1600px; margin:0 auto; padding:0 20px 30px; color:var(--sub); font-size:12px; line-height:1.8; }}
+.foot a {{ color:var(--accent); text-decoration:none; }}
+@media(max-width:640px){{ .header h1{{font-size:19px;}} .card .v{{font-size:20px;}} .nav{{position:static;justify-content:flex-start;padding:10px 16px 0;}} }}
+</style></head><body>
+<div class="nav">{_nav_html("t1")}</div>
+<div class="header"><h1>📅 次日追踪 · T+1 表现</h1>
+<div class="rule">以首次入选日为 T，追踪下一交易日（T+1）的开盘 / 午间 / 收盘 / 最高 / 最低表现，
+并以入选价为买入基准计算策略收益。收盘后固化，错过的自动回溯补抓。</div></div>
+<div class="cards">
+<div class="card"><div class="k">已跟踪</div><div class="v">{len(done)}</div></div>
+<div class="card"><div class="k">次日平均涨幅</div><div class="v">{avg_close:+.2f}%</div></div>
+<div class="card"><div class="k">策略平均收益</div><div class="v">{avg_strat:+.2f}%</div></div>
+<div class="card"><div class="k">策略胜率</div><div class="v">{win_rate}%</div></div>
+</div>
+<div class="wrap"><table id="t1tbl"><thead><tr>{head}</tr></thead><tbody>{chr(10).join(body)}</tbody></table></div>
+<div class="pager" id="pager"></div>
+<div class="foot">数据由 GitHub Actions 自动生成 · 来源：观察池累计记录</div>
+<script>
+var tbl=document.getElementById('t1tbl'), PAGE_SIZE=12, curPage=1;
+function renderPager(total){{
+  var box=document.getElementById('pager');
+  if(total<=1){{box.innerHTML='';return;}}
+  var h='<button class="pbtn" onclick="goPage(curPage-1)"'+(curPage<=1?' disabled':'')+'>‹ 上一页</button>';
+  h+='<span class="pinfo">第 '+curPage+' / '+total+' 页</span>';
+  h+='<button class="pbtn" onclick="goPage(curPage+1)"'+(curPage>=total?' disabled':'')+'>下一页 ›</button>';
+  box.innerHTML=h;
+}}
+function goPage(p){{curPage=p;applyFilter();window.scrollTo(0,document.querySelector('.wrap').offsetTop-70);}}
+function applyFilter(){{
+  var all=Array.prototype.slice.call(tbl.querySelectorAll('tbody tr'));
+  var data=[];
+  all.forEach(function(tr){{ if(!tr.classList.contains('date-row')) data.push(tr); }});
+  all.forEach(function(tr){{tr.style.display='none';}});
+  var total=Math.max(1,Math.ceil(data.length/PAGE_SIZE));
+  if(curPage>total)curPage=total; if(curPage<1)curPage=1;
+  var slice=data.slice((curPage-1)*PAGE_SIZE,curPage*PAGE_SIZE);
+  slice.forEach(function(tr){{tr.style.display='';}});
+  // 找到当前页第一行在 all 中的位置，向上找最近的 date-row 显示
+  if(slice.length){{
+    var firstIdx=all.indexOf(slice[0]);
+    for(var j=firstIdx;j>=0;j--){{
+      if(all[j].classList.contains('date-row')){{ all[j].style.display=''; break; }}
+    }}
+    // 若切片跨日期，检查每个可见行前面是否有未显示的 date-row
+    slice.forEach(function(tr){{
+      var k=all.indexOf(tr);
+      for(var j=k;j>=0;j--){{
+        if(all[j].classList.contains('date-row')){{ if(all[j].style.display==='none') all[j].style.display=''; break; }}
+      }}
+    }});
+  }}
+  renderPager(total);
+}}
+applyFilter();
+</script>
+{SMART_LINK_JS}
+</body></html>"""
+    out.write_text(html, encoding="utf-8")
+    print(f"[T+1页] 已生成 {out.name}（{len(rows)} 个标的，{len(dates)} 个交易日）")
 
 
 # ---------------- T+1 次日表现跟踪 ----------------
@@ -1598,6 +2944,9 @@ def main():
         else:
             # 收盘后空转：CSV 无实际变化 → 不重渲染 HTML（时间戳不动），工作区干净
             print("[跳过] CSV 数据无变化，HTML 保持原样（避免空转刷屏）")
+        render_record_html()  # 入选池页（内容无变化则不会产生 git 提交）
+        render_15min_html()   # 15分钟档入选专页
+        render_t1_html()      # T+1 次日追踪页
         print(f"[循环结束] 共 {iterations} 次扫描尝试，观察池共 {len(pool)} 只")
         if not git_sync_after():  # 统一 commit+push 一次，与云端互不冲突
             print("::warning::git 同步失败，本次增量保留在本地，下次运行会自动重试")
@@ -1614,7 +2963,15 @@ def main():
             rows = run_screener()
             print(f"[结果] 本次命中 {len(rows)} 只")
             if rows:
-                _merge_rows(pool, rows, now)
+                if FUNDAMENTAL_GATE_ENABLED:
+                    rows = _fundamental_gate(rows)
+                if rows:
+                    _merge_rows(pool, rows, now)
+                    # 盘中时点对比记录（与 loop 模式一致）
+                    try:
+                        record_checkpoint(rows, now, args.force)
+                    except Exception as e:
+                        print(f"[盘中记录] 本轮记录失败（不影响选股）: {type(e).__name__}: {e}")
         except MissingSecret as e:
             print(f"[致命] {e}")
             sys.exit(1)
@@ -1629,6 +2986,9 @@ def main():
     else:
         # 收盘后空转：CSV 无实际变化 → 不重渲染 HTML（时间戳不动），工作区干净
         print("[跳过] CSV 数据无变化，HTML 保持原样（避免空转刷屏）")
+    render_record_html()  # 入选池页（内容无变化则不会产生 git 提交）
+    render_15min_html()   # 15分钟档入选专页
+    render_t1_html()      # T+1 次日追踪页
     print(f"[累计] 观察池共 {len(pool)} 只")
     if not git_sync_after():  # 把本地本次扫描合并回仓库，与云端互为补充
         print("::warning::git 同步失败，本次增量保留在本地，下次运行会自动重试")
