@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>15分钟入选 · 专页</title>
+<style>
+:root {
+  --red:#d1242f; --green:#1a7f37; --ink:#1f2328; --sub:#656d76;
+  --line:#d8dee4; --card:#fff; --accent:#0969da;
+}
+* { box-sizing:border-box; }
+body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+       margin:0; color:var(--ink); background:linear-gradient(180deg,#f0f4f9 0,#f6f8fa 220px); }
+.header { padding:22px 20px 6px; max-width:1600px; margin:0 auto; }
+.header h1 { font-size:23px; margin:0 0 6px; letter-spacing:.3px; }
+.header .rule { color:var(--sub); font-size:12.5px; line-height:1.7; }
+.nav { position:fixed; top:16px; right:18px; z-index:20; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.nav a { background:#fff; color:var(--accent); border:1px solid var(--accent);
+          text-decoration:none; padding:8px 12px; border-radius:8px; font-size:12.5px;
+          font-weight:600; box-shadow:0 1px 4px rgba(0,0,0,.08); }
+.nav a.on { background:var(--accent); color:#fff; }
+.nav a.alt { color:var(--red); border-color:var(--red); }
+.toolbar { max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.toolbar input { flex:1; min-width:200px; padding:9px 12px; border:1px solid var(--line);
+                  border-radius:8px; font-size:13px; }
+.dates { max-width:1600px; margin:0 auto 10px; padding:0 20px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.dates .lbl { color:var(--sub); font-size:12.5px; margin-right:4px; }
+.dbtn { background:#fff; border:1px solid var(--line); color:#424a53; padding:5px 11px;
+         border-radius:16px; font-size:12px; cursor:pointer; }
+.dbtn:hover { border-color:var(--accent); color:var(--accent); }
+.dbtn.active { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+.wrap { max-width:1600px; margin:0 auto; padding:0 20px 40px; overflow-x:auto; }
+table { border-collapse:separate; border-spacing:0; white-space:nowrap; font-size:12.5px;
+         background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+th,td { border-bottom:1px solid var(--line); border-right:1px solid #eef1f4; padding:7px 10px; text-align:left; }
+th { font-weight:600; }
+.group-row th { text-align:center; font-size:12px; letter-spacing:1px; padding:8px 10px; }
+.head-row th { background:#f6f8fa; font-size:11px; color:#424a53; padding:6px 10px; }
+.pg-base { background:#eaeef2; color:#24292f; }
+.pg-stat { background:#efe6ff; color:#6639ba; }
+.pg-price { background:#ddf0ff; color:#0550ae; }
+.pg-theme { background:#e0e9ff; color:#2a4a9e; }
+.date-row td { background:#fff8e6; font-weight:700; font-size:14px; color:#9a6700; }
+.cal { margin-right:4px; }
+.day-stat { float:right; font-weight:500; font-size:12px; color:#b08800; }
+tbody tr.data-row:nth-child(even) { background:#fafbfc; }
+tbody tr.data-row:hover td { background:#d0e7ff; }
+td.up { color:var(--red); font-weight:600; }
+td.down { color:var(--green); font-weight:600; }
+.badge { display:inline-block; min-width:22px; text-align:center; background:#efe6ff; color:#6639ba;
+          border-radius:10px; padding:1px 7px; font-size:11px; font-weight:700; }
+.tp-cell { min-width:360px; max-width:640px; white-space:normal; line-height:1.5; }
+.tp { display:inline-block; background:#eef4ff; color:#0550ae; border:1px solid #d0e7ff;
+       border-radius:5px; padding:0 5px; margin:1px 2px 1px 0; font-size:10.5px; }
+td a { color:var(--accent); text-decoration:none; font-weight:600; }
+td a:hover { text-decoration:underline; }
+.pager { display:flex; gap:10px; justify-content:center; align-items:center; padding:14px 20px 0; flex-wrap:wrap; }
+.pbtn { background:#fff; border:1px solid var(--line); border-radius:8px; padding:7px 14px; font-size:13px; cursor:pointer; color:var(--accent); }
+.pbtn:disabled { opacity:.45; cursor:default; }
+.pinfo { font-size:13px; color:var(--sub); }
+.foot { max-width:1600px; margin:0 auto; padding:0 20px 30px; color:var(--sub); font-size:12px; line-height:1.8; }
+.foot a { color:var(--accent); text-decoration:none; }
+@media(max-width:640px){ .header h1{font-size:19px;} .nav{position:static;justify-content:flex-start;padding:10px 16px 0;} }
+</style></head><body>
+<div class="nav"><a href="观察池_累计.html">📋 总记录</a><a href="盘中对比记录.html">🏆 入选池</a><a href="15分钟入选.html" class="on">⏱ 15分钟</a><a href="次日追踪.html">📅 次日追踪</a><a class="alt" href="盘中命中明细_流水.csv">📄 命中流水</a></div>
+<div class="header">
+  <h1>⏱ 15分钟档 · 入选记录</h1>
+  <div class="rule">上午 09:45–11:30 每15分钟（基准=开盘价）；下午 13:15–15:00 每15分钟（基准=13:00价）。
+  现价高于基准即入选。同一标的同一天按 15 分钟档命中次数累计，时点明细列出每次触发时间。<br>
+  想看每一次触发的原始流水，点右上角「命中流水」或页面底部「15分钟流水」。</div>
+</div>
+<div class="toolbar"><input id="q" placeholder="🔍 搜索代码 / 名称 / 题材…"></div>
+<div class="dates"><span class="lbl">日期回看：</span><button class="dbtn active" data-d="all">全部</button><button class="dbtn" data-d="2026-12-04">2026-12-04</button><button class="dbtn" data-d="2026-12-03">2026-12-03</button><button class="dbtn" data-d="2026-12-02">2026-12-02</button></div>
+<div class="wrap"><table id="tbl">
+<thead>
+<tr class="group-row"><th colspan="3" class="pg-base">基础</th><th colspan="3" class="pg-stat">15分统计</th><th colspan="5" class="pg-price">价格对比</th><th colspan="2" class="pg-theme">题材</th></tr>
+<tr class="head-row"><th class="pg-base">代码</th><th class="pg-base">名称</th><th class="pg-base">记录日期</th><th class="pg-stat">入选次数</th><th class="pg-stat">入选时点明细</th><th class="pg-stat">最近入选时间</th><th class="pg-price">现价(元)</th><th class="pg-price">当日涨幅(%)</th><th class="pg-price">对比基准</th><th class="pg-price">基准价(元)</th><th class="pg-price">高于基准(%)</th><th class="pg-theme">所属行业</th><th class="pg-theme">概念题材</th></tr>
+</thead>
+<tbody>
+<tr class="date-row" data-date="2026-12-04"><td colspan="13"><span class="cal">📅</span> 2026-12-04<span class="day-stat">4 个 · 15分入选 56 次</span></td></tr>
+<tr class="data-row" data-date="2026-12-04"><td>601012</td><td><a href="https://quote.eastmoney.com/sh601012.html" target="_blank" rel="noopener">隆基绿能</a></td><td>2026-12-04</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>31.23</td><td class="up">3.40</td><td>开盘价;13:00价</td><td>30.23</td><td class="up">2.88</td><td>光伏</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-04"><td>600519</td><td><a href="https://quote.eastmoney.com/sh600519.html" target="_blank" rel="noopener">贵州茅台</a></td><td>2026-12-04</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>20.13</td><td class="up">2.50</td><td>开盘价;13:00价</td><td>19.44</td><td class="up">2.88</td><td>银行</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-04"><td>300750</td><td><a href="https://quote.eastmoney.com/sz300750.html" target="_blank" rel="noopener">宁德时代</a></td><td>2026-12-04</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>27.53</td><td class="up">3.10</td><td>开盘价;13:00价</td><td>26.63</td><td class="up">2.89</td><td>新能源</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-04"><td>002594</td><td><a href="https://quote.eastmoney.com/sz002594.html" target="_blank" rel="noopener">比亚迪</a></td><td>2026-12-04</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>23.83</td><td class="up">2.80</td><td>开盘价;13:00价</td><td>23.04</td><td class="up">2.86</td><td>汽车</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="date-row" data-date="2026-12-03"><td colspan="13"><span class="cal">📅</span> 2026-12-03<span class="day-stat">9 个 · 15分入选 126 次</span></td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>601318</td><td><a href="https://quote.eastmoney.com/sh601318.html" target="_blank" rel="noopener">中国平安</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>46.03</td><td class="up">4.60</td><td>开盘价;13:00价</td><td>44.62</td><td class="up">2.87</td><td>银行</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>601012</td><td><a href="https://quote.eastmoney.com/sh601012.html" target="_blank" rel="noopener">隆基绿能</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>57.13</td><td class="up">3.10</td><td>开盘价;13:00价</td><td>55.4</td><td class="up">2.89</td><td>光伏</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>600519</td><td><a href="https://quote.eastmoney.com/sh600519.html" target="_blank" rel="noopener">贵州茅台</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>34.93</td><td class="up">3.70</td><td>开盘价;13:00价</td><td>33.82</td><td class="up">2.9</td><td>食品</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>600036</td><td><a href="https://quote.eastmoney.com/sh600036.html" target="_blank" rel="noopener">招商银行</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>64.53</td><td class="up">3.70</td><td>开盘价;13:00价</td><td>62.59</td><td class="up">2.89</td><td>电子</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>300750</td><td><a href="https://quote.eastmoney.com/sz300750.html" target="_blank" rel="noopener">宁德时代</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>49.73</td><td class="up">2.50</td><td>开盘价;13:00价</td><td>48.21</td><td class="up">2.88</td><td>汽车</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>002594</td><td><a href="https://quote.eastmoney.com/sz002594.html" target="_blank" rel="noopener">比亚迪</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>42.33</td><td class="up">4.30</td><td>开盘价;13:00价</td><td>41.01</td><td class="up">2.9</td><td>医药</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>002475</td><td><a href="https://quote.eastmoney.com/sz002475.html" target="_blank" rel="noopener">立讯精密</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>60.83</td><td class="up">3.40</td><td>开盘价;13:00价</td><td>59.0</td><td class="up">2.88</td><td>食品</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>000858</td><td><a href="https://quote.eastmoney.com/sz000858.html" target="_blank" rel="noopener">五粮液</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>38.63</td><td class="up">4.00</td><td>开盘价;13:00价</td><td>37.42</td><td class="up">2.89</td><td>电子</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-03"><td>000333</td><td><a href="https://quote.eastmoney.com/sz000333.html" target="_blank" rel="noopener">美的集团</a></td><td>2026-12-03</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>53.43</td><td class="up">2.80</td><td>开盘价;13:00价</td><td>51.81</td><td class="up">2.88</td><td>新能源</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="date-row" data-date="2026-12-02"><td colspan="13"><span class="cal">📅</span> 2026-12-02<span class="day-stat">10 个 · 15分入选 140 次</span></td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>601318</td><td><a href="https://quote.eastmoney.com/sh601318.html" target="_blank" rel="noopener">中国平安</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>79.33</td><td class="up">2.50</td><td>开盘价;13:00价</td><td>76.98</td><td class="up">2.88</td><td>新能源</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>601012</td><td><a href="https://quote.eastmoney.com/sh601012.html" target="_blank" rel="noopener">隆基绿能</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>90.43</td><td class="up">3.40</td><td>开盘价;13:00价</td><td>87.77</td><td class="up">2.88</td><td>电子</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>600519</td><td><a href="https://quote.eastmoney.com/sh600519.html" target="_blank" rel="noopener">贵州茅台</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>68.23</td><td class="up">4.00</td><td>开盘价;13:00价</td><td>66.19</td><td class="up">2.89</td><td>医药</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>600036</td><td><a href="https://quote.eastmoney.com/sh600036.html" target="_blank" rel="noopener">招商银行</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>97.83</td><td class="up">4.00</td><td>开盘价;13:00价</td><td>94.97</td><td class="up">2.87</td><td>银行</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>300750</td><td><a href="https://quote.eastmoney.com/sz300750.html" target="_blank" rel="noopener">宁德时代</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>83.03</td><td class="up">2.80</td><td>开盘价;13:00价</td><td>80.58</td><td class="up">2.88</td><td>光伏</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>002594</td><td><a href="https://quote.eastmoney.com/sz002594.html" target="_blank" rel="noopener">比亚迪</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>75.63</td><td class="up">4.60</td><td>开盘价;13:00价</td><td>73.39</td><td class="up">2.88</td><td>汽车</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>002475</td><td><a href="https://quote.eastmoney.com/sz002475.html" target="_blank" rel="noopener">立讯精密</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>94.13</td><td class="up">3.70</td><td>开盘价;13:00价</td><td>91.36</td><td class="up">2.89</td><td>医药</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>000858</td><td><a href="https://quote.eastmoney.com/sz000858.html" target="_blank" rel="noopener">五粮液</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>71.93</td><td class="up">4.30</td><td>开盘价;13:00价</td><td>69.79</td><td class="up">2.88</td><td>银行</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>000333</td><td><a href="https://quote.eastmoney.com/sz000333.html" target="_blank" rel="noopener">美的集团</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>86.73</td><td class="up">3.10</td><td>开盘价;13:00价</td><td>84.17</td><td class="up">2.89</td><td>食品</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+<tr class="data-row" data-date="2026-12-02"><td>000001</td><td><a href="https://quote.eastmoney.com/sz000001.html" target="_blank" rel="noopener">平安银行</a></td><td>2026-12-02</td><td><span class="badge">14</span></td><td class="tp-cell"><span class="tp">09:45</span><span class="tp">10:00</span><span class="tp">10:15</span><span class="tp">10:30</span><span class="tp">10:45</span><span class="tp">11:00</span><span class="tp">11:15</span><span class="tp">11:30</span><span class="tp">13:15</span><span class="tp">13:30</span><span class="tp">13:45</span><span class="tp">14:00</span><span class="tp">14:15</span><span class="tp">14:30</span></td><td>14:30:30</td><td>101.53</td><td class="up">4.30</td><td>开盘价;13:00价</td><td>98.56</td><td class="up">2.88</td><td>汽车</td><td>融资融券;沪股通;机构重仓;深成500;社保重仓;MSCI中国</td></tr>
+</tbody></table></div>
+<div class="pager" id="pager"></div>
+<div class="foot">数据由 GitHub Actions 自动生成 · 来源：命中流水（仅15分钟档） ·
+<a href="15分钟入选_流水.csv">15分钟流水</a> ·
+<a href="盘中命中明细_流水.csv">完整命中流水</a> ·
+<a href="盘中对比记录.html">入选池（5分钟+15分钟）</a></div>
+<script>
+var q=document.getElementById('q'), tbl=document.getElementById('tbl');
+var activeDate='all', curPage=1, PAGE_SIZE=12;
+function renderPager(total){
+  var box=document.getElementById('pager');
+  if(total<=1){box.innerHTML='';return;}
+  var h='<button class="pbtn" onclick="goPage(curPage-1)"'+(curPage<=1?' disabled':'')+'>‹ 上一页</button>';
+  h+='<span class="pinfo">第 '+curPage+' / '+total+' 页</span>';
+  h+='<button class="pbtn" onclick="goPage(curPage+1)"'+(curPage>=total?' disabled':'')+'>下一页 ›</button>';
+  box.innerHTML=h;
+}
+function goPage(p){ curPage=p; applyFilter(); window.scrollTo(0, document.querySelector('.wrap').offsetTop-70); }
+function applyFilter(){
+  var v=q.value.trim().toLowerCase();
+  var all=tbl.querySelectorAll('tbody tr');
+  all.forEach(function(tr){tr.style.display='none';});
+  var shown=[];
+  all.forEach(function(tr){
+    if(!tr.classList.contains('data-row')) return;
+    var okDate=activeDate==='all'||tr.getAttribute('data-date')===activeDate;
+    var okText=!v||tr.textContent.toLowerCase().indexOf(v)>-1;
+    if(okDate&&okText) shown.push(tr);
+  });
+  var total=Math.max(1,Math.ceil(shown.length/PAGE_SIZE));
+  if(curPage>total) curPage=total; if(curPage<1) curPage=1;
+  shown.slice((curPage-1)*PAGE_SIZE,curPage*PAGE_SIZE).forEach(function(tr){tr.style.display='';});
+  var last=null;
+  all.forEach(function(tr){
+    if(tr.classList.contains('date-row')) last=tr;
+    else if(tr.classList.contains('data-row')&&tr.style.display!=='none'&&last) last.style.display='';
+  });
+  renderPager(total);
+}
+q.addEventListener('input',function(){curPage=1;applyFilter();});
+document.querySelectorAll('.dbtn').forEach(function(b){
+  b.addEventListener('click',function(){
+    document.querySelectorAll('.dbtn').forEach(function(x){x.classList.remove('active');});
+    b.classList.add('active'); activeDate=b.getAttribute('data-d'); curPage=1; applyFilter();
+  });
+});
+applyFilter();
+</script>
+
+<script>
+(function () {
+  var mobile = /Android|iPhone|iPad|iPod|Mobile|Windows Phone|BlackBerry/i.test(navigator.userAgent || '');
+  document.querySelectorAll('a[href*="eastmoney.com"]').forEach(function (a) {
+    var m = (a.getAttribute('href') || '').match(/quote\.eastmoney\.com\/(sh|sz)(\d{6})\.html/);
+    if (!m) return;
+    var code = m[1] + m[2];
+    a.href = mobile
+      ? 'https://quote.eastmoney.com/unify/r/' + (m[1] === 'sh' ? '1' : '0') + '.' + m[2]
+      : 'https://quote.eastmoney.com/' + code + '.html';
+    a.title = mobile ? '东方财富手机行情' : '东方财富电脑行情';
+  });
+})();
+</script>
+
+</body></html>
