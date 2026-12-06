@@ -21,8 +21,10 @@ import asyncio
 import csv
 import json
 import os
+import random
 import stat
 import sys
+import time as _time
 import uuid
 import re
 from datetime import datetime, timezone, timedelta
@@ -36,6 +38,60 @@ WORKSPACE = Path(__file__).resolve().parent
 OUTPUT_DIR = WORKSPACE / "mx_stocks_screener"
 TMP_DIR = OUTPUT_DIR / "_tmp"
 MASTER_CSV = OUTPUT_DIR / "观察池_累计.csv"
+
+# ============ 元数据缓存 + 请求节流（防东财风控） ============
+# 背景：东财 datacenter(F10) 属非官方网页接口，无 SLA。虽然本项目请求量极小
+#   （每刻候选仅 3~4 只、每天 100~150 次，远低于封禁阈值 2000/日），
+#   但仍遵守社区安全铁律：串行、随机抖动、完整请求头、Session 复用、缓存降频。
+# 持久化：GitHub Actions 每次冷启动内存缓存清空，故把「行业/基本面/MACD」
+#   落到仓库内 JSON 文件随 git 提交，跨运行复用，稳态下几乎不再请求东财。
+META_CACHE_FILE = OUTPUT_DIR / "_meta_cache.json"
+
+# 模块级共享会话：Keep-Alive 复用连接，避免每次请求新建 TCP/TLS 握手
+_HTTP = httpx.Client(
+    headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+        "Accept": "application/json, text/plain, */*",
+    },
+    timeout=12.0,
+    follow_redirects=True,
+)
+# 会话级默认头：东财请求需带 Referer（腾讯请求单独覆盖）
+_EM_HEADERS = {"Referer": "https://data.eastmoney.com/"}
+_TX_HEADERS = {"Referer": "https://gu.qq.com/"}
+
+
+def _polite_sleep():
+    """请求间随机抖动 0.6~1.4s：打散固定间隔，避免被识别为机器人。
+    串行调用（无并发）+ 抖动 = 满足东财安全铁律的前两条。"""
+    try:
+        _time.sleep(0.6 + random.random() * 0.8)
+    except Exception:
+        pass
+
+
+def _load_meta_cache():
+    """读持久化缓存。结构：{行业:{code:{v,ts}}, 基本面:{code:{ttm,debt,rep,ts}}, MACD:{code:{v,ts}}}"""
+    try:
+        if META_CACHE_FILE.exists():
+            return json.loads(META_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"[缓存] 读取失败({type(e).__name__})，按空缓存继续")
+    return {"行业": {}, "基本面": {}, "MACD": {}}
+
+
+def _save_meta_cache(cache):
+    """写回持久化缓存（随 git 提交，跨 GitHub Actions 运行复用）。best-effort。"""
+    try:
+        META_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        META_CACHE_FILE.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        print(f"[缓存] 写入失败({type(e).__name__})，不影响主流程")
+
+
+META_CACHE = _load_meta_cache()  # 模块级单例，进程启动时读一次
 
 MCP_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/selectSecurity"
 AUTH_BASE = os.environ.get("EM_AUTH_BASE", "https://ai-saas.eastmoney.com").rstrip("/")
@@ -618,7 +674,23 @@ def run_screener() -> list:
 # 失败策略：接口异常 → 放行（best-effort，避免误杀，保持监控连续性），打日志。
 
 _FUND_MAX_DEBT_RATIO = 70.0      # 资产负债率阈值 %
-_FUND_CACHE = {}                 # code -> (日期, ttm净利, 负债率, 报告期)
+_FUND_CACHE = {}                 # code -> (日期, ttm净利, 负债率, 报告期)  进程内二级缓存
+
+# 财报季度披露窗口（CST）：一季报 4/30、中报 8/31、三季报 10/31、年报 4/30。
+# 基本面是季度级慢变量：在下一次披露窗口结束前，同一份报告期数据不会变。
+# 缓存命中规则：报告期(rep)未变 → 直接用缓存，不重复请求东财。
+_FUND_DISCLOSURE = [(4, 30), (8, 31), (10, 31)]  # 一年内的关键披露截止日
+
+
+def _fund_epoch(dt):
+    """返回当前时间所在的「财报有效报告期序号」：每次披露窗口结束后 +1。
+    同一序号内基本面数据视为不变，缓存可放心复用。"""
+    y, m, d = dt.year, dt.month, dt.day
+    idx = y * 3  # 每年 3 个窗口（把年报并入次年 4/30 处理）
+    for mm, dd in _FUND_DISCLOSURE:
+        if (m, d) >= (mm, dd):
+            idx += 1
+    return idx
 
 
 def _secid(code: str) -> str:
@@ -628,20 +700,32 @@ def _secid(code: str) -> str:
 
 
 def _fetch_fundamental(code: str):
-    """拉取最新 5 期财务，返回 (ttm_netprofit, debt_ratio, report_date)；失败返回 None。"""
+    """拉取最新 5 期财务，返回 (ttm_netprofit, debt_ratio, report_date)；失败返回 None。
+    三级缓存：进程内 _FUND_CACHE → 持久化 META_CACHE（按报告期失效）→ 东财请求。"""
     # 缓存日界统一用北京时间（与全局口径一致），避免 UTC runner 上日界错位 8 小时
-    today = now_shanghai().strftime("%Y-%m-%d")
+    now = now_shanghai()
+    today = now.strftime("%Y-%m-%d")
     cached = _FUND_CACHE.get(code)
     if cached and cached[0] == today:
         return cached[1], cached[2], cached[3]
+
+    # 持久化缓存：报告期序号未变即复用（跨 GitHub Actions 运行有效）
+    epoch = _fund_epoch(now)
+    pf = (META_CACHE.setdefault("基本面", {})).get(code)
+    if pf and pf.get("epoch") == epoch and pf.get("rep"):
+        val = (pf.get("ttm"), pf.get("debt"), pf["rep"])
+        _FUND_CACHE[code] = (today,) + val
+        return val
+
     secid = _secid(code)
     url = ("https://datacenter.eastmoney.com/securities/api/data/v1/get"
            "?reportName=RPT_F10_FINANCE_MAINFINADATA"
            "&columns=SECUCODE,REPORT_DATE,PARENTNETPROFIT,ZCFZL"
            f"&filter=(SECUCODE%3D%22{secid}%22)"
            "&pageNumber=1&pageSize=5&sortTypes=-1&sortColumns=REPORT_DATE")
+    _polite_sleep()  # 东财请求前抖动，杜绝突发连击
     try:
-        r = httpx.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        r = _HTTP.get(url, headers=_EM_HEADERS, timeout=12)
         rows = ((r.json().get("result") or {}).get("data")) or []
     except Exception as e:
         print(f"[基本面] {code} 数据获取失败({type(e).__name__})，放行")
@@ -679,8 +763,13 @@ def _fetch_fundamental(code: str):
         same_last = next((p for p in periods if p[1] == m0 and p[0] < y0), None)
         if annual and same_last:
             ttm = np0 + annual[2] - same_last[2]
-    _FUND_CACHE[code] = (today, ttm, debt0, f"{y0}-{m0:02d}")
-    return ttm, debt0, f"{y0}-{m0:02d}"
+    rep = f"{y0}-{m0:02d}"
+    val = (ttm, debt0, rep)
+    _FUND_CACHE[code] = (today,) + val
+    META_CACHE.setdefault("基本面", {})[code] = {
+        "ttm": ttm, "debt": debt0, "rep": rep, "epoch": epoch, "ts": today,
+    }
+    return val
 
 
 
@@ -721,8 +810,7 @@ def tx_fetch_batch(rows, timeout=8.0):
     qstr = ",".join(pre + c for c, pre in codes)
     url = f"https://qt.gtimg.cn/q={qstr}"
     try:
-        resp = httpx.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
-                         timeout=timeout)
+        resp = _HTTP.get(url, headers=_TX_HEADERS, timeout=timeout)
         text = resp.text
     except Exception as e:
         print(f"[补全] 腾讯批量请求失败: {type(e).__name__}: {e}")
@@ -786,29 +874,47 @@ def tx_enrich_rows(rows, timeout=8.0):
 #     自算 EMA12/EMA26 → DIF/DEA → MACD柱（2×(DIF-DEA)），无需鉴权。
 # 全部 best-effort：接口异常时留空，不阻断选股；按日缓存避免重复请求。
 
-_INDUSTRY_CACHE = {}   # code -> (日期, 行业字符串)
-_MACD_CACHE = {}       # code -> (日期, MACD柱字符串)
+_INDUSTRY_CACHE = {}   # code -> (日期, 行业字符串)  进程内二级缓存
+_MACD_CACHE = {}       # code -> (日期, MACD柱字符串)  进程内二级缓存
+_INDUSTRY_TTL_DAYS = 90  # 行业分类年级别稳定，缓存 90 天（远小于分类调整周期）
 
 
 def _fetch_industry(code):
-    """东财 F10 所属行业（EM2016 细分行业）。失败返回 ""。"""
-    today = now_shanghai().strftime("%Y-%m-%d")
+    """东财 F10 所属行业（EM2016 细分行业）。失败返回 ""。
+    三级缓存：进程内 → 持久化(90天) → 东财请求。行业是慢变量，可长期复用。"""
+    from datetime import date as _date
+    today_dt = now_shanghai().date()
+    today = today_dt.strftime("%Y-%m-%d")
     cached = _INDUSTRY_CACHE.get(code)
     if cached and cached[0] == today:
         return cached[1]
+
+    pi = (META_CACHE.setdefault("行业", {})).get(code)
+    if pi and pi.get("v") and pi.get("ts"):
+        try:
+            age = (today_dt - _date.fromisoformat(pi["ts"])).days
+            if 0 <= age <= _INDUSTRY_TTL_DAYS:
+                _INDUSTRY_CACHE[code] = (today, pi["v"])
+                return pi["v"]
+        except Exception:
+            pass
+
     secid = _secid(code)
     url = ("https://datacenter.eastmoney.com/securities/api/data/v1/get"
            "?reportName=RPT_F10_BASIC_ORGINFO"
            "&columns=SECUCODE,EM2016"
            f"&filter=(SECUCODE%3D%22{secid}%22)")
+    _polite_sleep()  # 东财请求前抖动
     try:
-        r = httpx.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        r = _HTTP.get(url, headers=_EM_HEADERS, timeout=12)
         data = ((r.json().get("result") or {}).get("data")) or []
         ind = (data[0].get("EM2016") or "").strip() if data else ""
     except Exception as e:
         print(f"[行业] {code} 获取失败({type(e).__name__})，留空")
         return ""
     _INDUSTRY_CACHE[code] = (today, ind)
+    if ind:
+        META_CACHE.setdefault("行业", {})[code] = {"v": ind, "ts": today}
     return ind
 
 
@@ -818,10 +924,16 @@ def _fetch_macd(code, plate):
     cached = _MACD_CACHE.get(code)
     if cached and cached[0] == today:
         return cached[1]
+    # 持久化缓存：MACD 日线级，同一交易日复用（跨运行有效）
+    pm = (META_CACHE.setdefault("MACD", {})).get(code)
+    if pm and pm.get("ts") == today and pm.get("v"):
+        _MACD_CACHE[code] = (today, pm["v"])
+        return pm["v"]
+
     pre = tx_tx_prefix(code, plate)
     url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={pre}{code},day,,,60"
     try:
-        r = httpx.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}, timeout=10)
+        r = _HTTP.get(url, headers=_TX_HEADERS, timeout=12)
         day = (((r.json().get("data") or {}).get(f"{pre}{code}") or {}).get("day")) or []
         closes = [float(x[2]) for x in day if len(x) >= 3]
         if len(closes) < 26:
@@ -842,6 +954,7 @@ def _fetch_macd(code, plate):
         print(f"[MACD] {code} 计算失败({type(e).__name__})，留空")
         return ""
     _MACD_CACHE[code] = (today, val)
+    META_CACHE.setdefault("MACD", {})[code] = {"v": val, "ts": today}
     return val
 
 
@@ -884,6 +997,9 @@ def backfill_extras(pool, force=False):
         print("[重填] 所有行已有补充字段，无需重填")
         return 0
     print(f"[重填] 开始补填 {len(targets)} 行的 行业/MACD/涨速 ...")
+    # 涨速：一次性批量拉腾讯行情（原来逐只请求，10 行=10 次；现在 1 次批量搞定）
+    need_speed = [r for r in targets if not (r.get("涨速(%)") or "").strip()]
+    speed_map = tx_fetch_batch(need_speed) if need_speed else {}
     n = 0
     for r in targets:
         code = (r.get("代码") or "").strip()
@@ -902,9 +1018,7 @@ def backfill_extras(pool, force=False):
                     r["MACD"] = macd
                     changed = True
             if not (r.get("涨速(%)") or "").strip():
-                # 涨速从腾讯批量行情单独取（复用 tx_fetch_batch）
-                d = tx_fetch_batch([{"代码": c6, "上市板块": plate}]).get(c6, {})
-                spd = d.get("涨速(%)", "")
+                spd = speed_map.get(c6, {}).get("涨速(%)", "")
                 if spd:
                     r["涨速(%)"] = spd
                     changed = True
@@ -1057,19 +1171,33 @@ def _has_data_changes():
     return not _git(["diff", "--quiet", "HEAD", "--", str(MASTER_CSV)])
 
 
+def _cache_has_changes():
+    """缓存文件相对 HEAD 是否有变化（含首次创建的 untracked 文件）。
+    用 git status --porcelain 而非 diff —— 后者检测不到未跟踪的新文件。"""
+    if not META_CACHE_FILE.exists():
+        return False
+    rel = META_CACHE_FILE.relative_to(WORKSPACE).as_posix()
+    ok, out = _git_out(["status", "--porcelain", "--", rel])
+    return ok and bool(out.strip())
+
+
 def git_sync_after():
     """推送本次增量到远端。push 失败 → pull --rebase → 重推一次；仍失败则 abort rebase 并留本地。"""
     if _NO_PUSH:
         # 本地镜像模式：绝不 commit/push，避免与云端（唯一写入方）抢同一份 CSV
         print("[git] --no-push：跳过 commit/push，仅保留本地镜像（数据以云端为准）")
         return True
-    if not _has_data_changes():
-        # CSV 无实际变化（收盘后 T+1 已全部跟踪完、无新入选）→ 不提交不推送
-        print("[git] 观察池数据无变化，跳过 commit/push（仅 HTML 时间戳更新不构成提交理由）")
+    # 元数据缓存先落盘：行业/基本面/MACD 跨 GitHub Actions 冷启动复用，降东财请求频率
+    _save_meta_cache(META_CACHE)
+    csv_changed = _has_data_changes()
+    cache_changed = _cache_has_changes()
+    if not csv_changed and not cache_changed:
+        # CSV 与缓存均无变化（收盘后 T+1 已跟踪完、无新入选）→ 不提交不推送
+        print("[git] 观察池数据与缓存均无变化，跳过 commit/push")
         return True
-    if _remote_covers_local():
+    if csv_changed and _remote_covers_local():
         # 同分钟双写：云端已在同一分钟推送了相同批次集合（本地无独有数据）→
-        # 放弃本地提交、直接对齐远端，从根上避免 push 被拒 → rebase 冲突卡死。
+        # 放弃本地提交、直接对齐远端。仅在 CSV 变化时判断；缓存变化不触发此分支。
         print("[git] 远端已包含本地全部批次（同分钟双写），放弃本地提交，对齐远端")
         _git(["reset", "--hard", "origin/main"])
         return True
@@ -1081,6 +1209,9 @@ def git_sync_after():
             _git(["add", str(_p)])
     if MASTER_HTML.exists():
         _git(["add", str(MASTER_HTML)])
+    # 元数据缓存（行业/基本面/MACD，跨运行复用，降东财请求频率）
+    if META_CACHE_FILE.exists():
+        _git(["add", str(META_CACHE_FILE)])
     # 3 个辅助页面 HTML
     for _n in ("盘中对比记录.html", "15分钟入选.html", "次日追踪.html"):
         _p = OUTPUT_DIR / _n
@@ -2251,8 +2382,7 @@ def _http_get_json(url, params=None, timeout=6.0, retries=2):
     last = None
     for attempt in range(retries):
         try:
-            r = httpx.get(url, params=params, timeout=timeout,
-                          headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+            r = _HTTP.get(url, params=params, timeout=timeout, headers=_TX_HEADERS)
             r.raise_for_status()
             return r.json()
         except Exception as e:
@@ -2269,8 +2399,7 @@ def _http_get_text(url, timeout=6.0, retries=2):
     last = None
     for attempt in range(retries):
         try:
-            r = httpx.get(url, timeout=timeout,
-                          headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+            r = _HTTP.get(url, timeout=timeout, headers=_TX_HEADERS)
             r.raise_for_status()
             return r.text
         except Exception as e:
