@@ -2262,7 +2262,10 @@ def cd_derive_stats(rows, flow15):
 
 
 def cd__write_csv(path, cols, rows):
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+    # 用 utf-8（非 utf-8-sig）：utf-8-sig 会写入 BOM，导致代码质量守卫的
+    # 「CSV 不得带 BOM」检查失败（每次派生都会重新带上）。读取端统一用
+    # utf-8-sig 打开，兼容有/无 BOM，故改这里不影响脚本自读。
+    with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
         for r in rows:
