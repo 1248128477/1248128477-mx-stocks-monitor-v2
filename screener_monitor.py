@@ -230,7 +230,12 @@ def _dedupe_issue_title() -> str:
 
 
 def _create_expiry_issue():
-    """在云端仓库开一个去重的续期提醒 Issue（优先用 gh，回退 REST）。"""
+    """key 失效时在仓库开一个去重的续期提醒 Issue。
+
+    云端（有 GITHUB_TOKEN）直接走 REST（内网快、稳定）；本地无 token 才用 gh。
+    不依赖任何标签：线上仓库可能没建 key-expiry 标签，带不存在的标签建 Issue 会 422。
+    去重纯按标题匹配，避免标签依赖。
+    """
     repo = os.environ.get("GITHUB_REPOSITORY")
     if not repo:
         print("[告警] 无法获取 GITHUB_REPOSITORY，跳过创建续期 Issue")
@@ -240,19 +245,39 @@ def _create_expiry_issue():
         "东方财富 API key 已失效（HTTP 401），选股已暂停。\n\n"
         "请在本机执行：\n"
         "    python screener_monitor.py --renew\n"
-        "扫码授权后，脚本会自动把新 key 推送到仓库 Secret（EM_API_KEY），"
-        "云端下个触发周期会自动用上新 key，无需其他操作。"
+        "扫码授权后（约 30 秒），新 key 会自动写入本地并推送到仓库 Secret "
+        "（EM_API_KEY），云端下个触发周期自动用上新 key，无需其他操作。"
     )
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:  # 云端：REST 优先
+        headers = {"Authorization": f"Bearer {token}",
+                   "Accept": "application/vnd.github+json"}
+        try:
+            rr = httpx.get(
+                f"https://api.github.com/repos/{repo}/issues",
+                params={"state": "open", "per_page": 100},
+                headers=headers, timeout=20)
+            if rr.status_code == 200:
+                for it in rr.json():
+                    if title in (it.get("title") or ""):
+                        print("[告警] 已存在未关闭的续期 Issue，跳过")
+                        return
+            cr = httpx.post(
+                f"https://api.github.com/repos/{repo}/issues", headers=headers,
+                json={"title": title, "body": body}, timeout=20)  # 不带标签，避免 422
+            if cr.status_code in (200, 201):
+                print(f"[告警] REST 创建续期 Issue 成功: {cr.json().get('html_url')}")
+            else:
+                print(f"[告警] REST 创建 Issue 失败: {cr.status_code} {cr.text[:150]}")
+        except Exception as e:
+            print(f"[告警] REST 创建 Issue 异常: {type(e).__name__}: {e}")
+        return  # 云端有 token 时不落到 gh，避免无谓卡 30 秒
+    # 本地兜底：gh（未设 GITHUB_TOKEN 时）
     try:
         import subprocess
-        # Windows 下抑制子进程控制台窗口（gh.exe 弹窗同样烦人）
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = subprocess.CREATE_NO_WINDOW
-        # 去重：先看是否已有未关闭的同名 Issue
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         r = subprocess.run(
-            ["gh", "issue", "list", "--repo", repo, "--state", "open",
-             "--label", "key-expiry", "--json", "title"],
+            ["gh", "issue", "list", "--repo", repo, "--state", "open", "--json", "title"],
             capture_output=True, text=True, timeout=30, creationflags=creationflags)
         if r.returncode == 0:
             import json as _j
@@ -261,37 +286,14 @@ def _create_expiry_issue():
                     print("[告警] 已存在未关闭的续期 Issue，跳过重复创建")
                     return
         r2 = subprocess.run(
-            ["gh", "issue", "create", "--repo", repo, "--title", title,
-             "--body", body, "--label", "key-expiry"],
+            ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
             capture_output=True, text=True, timeout=30, creationflags=creationflags)
         if r2.returncode == 0:
             print(f"[告警] 已创建续期 Issue: {r2.stdout.strip()}")
-            return
-        print(f"[告警] gh issue create 失败: {r2.stderr.strip()[:200]}")
+        else:
+            print(f"[告警] gh issue create 失败: {r2.stderr.strip()[:200]}")
     except Exception as e:
         print(f"[告警] 创建 Issue 异常: {type(e).__name__}: {e}")
-    # 回退：REST API（需要 GITHUB_TOKEN，Actions 已注入）
-    token = os.environ.get("GITHUB_TOKEN")
-    if not token:
-        return
-    try:
-        headers = {"Authorization": f"Bearer {token}",
-                   "Accept": "application/vnd.github+json"}
-        rr = httpx.get(
-            f"https://api.github.com/repos/{repo}/issues",
-            params={"state": "open", "labels": "key-expiry", "per_page": 20},
-            headers=headers, timeout=20)
-        if rr.status_code == 200:
-            for it in rr.json():
-                if title in (it.get("title") or ""):
-                    print("[告警] 已存在未关闭的续期 Issue，跳过")
-                    return
-        cr = httpx.post(
-            f"https://api.github.com/repos/{repo}/issues", headers=headers,
-            json={"title": title, "body": body, "labels": ["key-expiry"]}, timeout=20)
-        print(f"[告警] REST 创建 Issue 状态: {cr.status_code}")
-    except Exception as e:
-        print(f"[告警] REST 创建 Issue 异常: {type(e).__name__}: {e}")
 
 
 def _push_secret(api_key: str):
