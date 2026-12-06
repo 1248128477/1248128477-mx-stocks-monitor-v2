@@ -5,19 +5,17 @@ concurrency:
   cancel-in-progress: false
 
 on:
-  schedule:
-    # 北京时间上午交易时段：UTC 1:00-3:59 = CST 9:00-11:59（9:30开盘，11:30上午收盘）
-    # 注：cron 的分钟字段与小时字段相互独立，「*/5 1-3 * * 1-5」这种步长+范围组合是合法写法，
-    #     与下面拆成的三条单小时条目完全等价。此处拆分仅为可读性与历史习惯，非平台限制。
-    - cron: '*/5 1 * * 1-5'     # UTC 1:00-1:59 每5分钟 → CST 9:00-9:59
-    - cron: '*/5 2 * * 1-5'     # UTC 2:00-2:59 每5分钟 → CST 10:00-10:59
-    - cron: '*/5 3 * * 1-5'     # UTC 3:00-3:59 每5分钟 → CST 11:00-11:59
-    # 北京时间下午交易时段：UTC 5:00-7:59 = CST 13:00-15:59（13:00开盘，15:00收盘）
-    - cron: '*/5 5 * * 1-5'     # UTC 5:00-5:59 每5分钟 → CST 13:00-13:59
-    - cron: '*/5 6 * * 1-5'     # UTC 6:00-6:59 每5分钟 → CST 14:00-14:59
-    - cron: '*/5 7 * * 1-5'     # UTC 7:00-7:59 每5分钟 → CST 15:00-15:59（15:00收盘，尾巴留缓冲）
-    # 独立收盘后 cron：专门兜底 T+1 跟踪抓取（不依赖下午 cron 的尾巴时段）
-    - cron: '5,20 7 * * 1-5'    # 北京 15:05 / 15:20（UTC 7:05/7:20）
+  # 原生 schedule 已停用：GitHub 定时在高峰会延迟甚至丢弃排队任务，不可靠。
+  # 改由 cron-job.org 每 15 分钟准点 POST workflow_dispatch 触发（18 个固定刻）。
+  # 如需恢复原生定时，取消下面 schedule 注释、并停掉 cron-job.org 的对应任务。
+  # schedule:
+  #   - cron: '30,45 1 * * 1-5'      # CST 09:30 / 09:45
+  #   - cron: '0,15,30,45 2 * * 1-5' # CST 10:00 / 10:15 / 10:30 / 10:45
+  #   - cron: '0,15,30 3 * * 1-5'    # CST 11:00 / 11:15 / 11:30
+  #   - cron: '0,15,30,45 5 * * 1-5' # CST 13:00 / 13:15 / 13:30 / 13:45
+  #   - cron: '0,15,30,45 6 * * 1-5' # CST 14:00 / 14:15 / 14:30 / 14:45
+  #   - cron: '0 7 * * 1-5'          # CST 15:00（收盘刻）
+  #   - cron: '20 7 * * 1-5'         # 收盘兜底 T+1（CST 15:20）
   workflow_dispatch:
     inputs:
       force:
@@ -64,14 +62,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Run monitor (loop, ~2min density)
+      - name: Run monitor (固定刻单次快照)
         env:
           EM_API_KEY: ${{ secrets.EM_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # 盘中对比记录的飞书推送（脚本内置：每次记录即时推送「名称+涨幅」一行一只，不折叠）
-          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
-          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}   # 若机器人未开启签名校验，可留空
-        run: python screener_monitor.py --loop ${{ github.event.inputs.force == 'true' && '--force' || '' }}
+        run: python screener_monitor.py ${{ github.event.inputs.force == 'true' && '--force' || '' }}
 
       - name: 触发 Pages 部署（数据已 push，立即重新部署网站）
         # 云端 monitor 的 push 用 GITHUB_TOKEN，GitHub 防递归设计下不会触发 pages.yml 的 push 事件；
