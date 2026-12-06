@@ -26,6 +26,7 @@ import sys
 import uuid
 import re
 from datetime import datetime, timezone, timedelta
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 import httpx  # pip install httpx
@@ -411,10 +412,46 @@ T1_COLS = [
     "策略收益_次日收盘(%)", "策略收益_次日最高(%)", "策略收益_次日最低(%)",
 ]
 # 输出列 = MAPPING 中除「仅内部」字段外的所有列 + 冻结快照 + T1 跟踪
+# 腾讯批量行情补全列（统一数据源：妙想选股 + 腾讯行情补字段）
+_ENRICH_COLS = [
+    "基准价(元)", "当前价(元)", "高于基准(%)", "今开(元)", "昨收(元)",
+    "最高(元)", "最低(元)", "振幅(%)", "成交额(万)", "涨速(%)",
+    "市盈率TTM", "市净率", "流通市值(亿)", "MACD", "所属行业",
+]
 MASTER_COLS = [m[0] for m in MAPPING if m[0] not in _LIVE_ONLY] + [
     "首次入选日期", "首次入选时间", "入选价(元)", "入选时涨跌幅(%)",
     "入选次数", "入选扫描时间点"
-] + T1_COLS
+] + T1_COLS + _ENRICH_COLS
+
+# 页面展示名统一映射：CSV 内部列名保持不变（真相源不动），只在表头渲染时映射成统一叫法。
+# 目标：同一概念在四个页面叫同一个名字。只改展示层，不碰数据层。
+COL_DISPLAY = {
+    "当前价(元)": "现价(元)",
+    "入选时涨跌幅(%)": "当日涨幅(%)",
+    "次日_收盘涨跌幅": "次日收盘(%)",
+    "次日_最高涨跌幅": "次日最高(%)",
+    "次日_最低涨跌幅": "次日最低(%)",
+    "次日_午间涨跌幅": "次日午间(%)",
+    "次日_开盘涨跌幅": "次日开盘(%)",
+    "次日_当前涨跌幅": "次日当前(%)",
+    "次日_收盘价(元)": "次日收盘价(元)",
+    "策略收益_次日收盘(%)": "策略收益(%)",
+    "策略收益_次日最高(%)": "策略最高(%)",
+    "策略收益_次日最低(%)": "策略最低(%)",
+    # 时间列统一：首次=入选时刻，全部命中=命中时刻明细
+    "首次入选时间": "入选时刻",
+    "入选扫描时间点": "命中时刻明细",
+    "最近入选时间": "最近时刻",
+    "入选时点明细": "命中时刻明细",
+    "记录日期": "入选日期",
+    "总市值": "总市值(亿)",
+    "跟踪日期": "跟踪日期",
+}
+
+
+def disp_col(c):
+    """列名 → 统一展示名（未定义映射则原样返回）。"""
+    return COL_DISPLAY.get(c, c)
 
 
 def now_shanghai() -> datetime:
@@ -450,6 +487,29 @@ def in_trading_hours(dt: datetime) -> bool:
     morning = datetime.strptime("09:30", "%H:%M").time() <= t <= datetime.strptime("11:30", "%H:%M").time()
     afternoon = datetime.strptime("13:00", "%H:%M").time() <= t <= datetime.strptime("15:00", "%H:%M").time()
     return morning or afternoon
+
+
+# ---------------- 固定 15 分钟快照时刻（18 刻）----------------
+# 交易日内的 18 个固定快照时刻：上午 09:30–11:30、下午 13:00–15:00，每 15 分钟一刻。
+# 系统只在这些刻抓取；15分钟页面按刻分组展示；飞书每刻推送「本刻命中」。
+# 这是整套系统唯一的时刻口径，页面/流水/推送三处共用，避免各行其是。
+FIXED_SLOTS = [
+    "09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30",
+    "13:00", "13:15", "13:30", "13:45", "14:00", "14:15", "14:30", "14:45", "15:00",
+]
+
+
+def floor_to_slot(dt):
+    """把任意时刻规整到 <= 它的最近固定刻。
+    早于 09:30 → 09:30；午休 11:30–13:00 → 11:30；晚于 15:00 → 15:00。"""
+    hm = dt.strftime("%H:%M")
+    slot = FIXED_SLOTS[0]
+    for s in FIXED_SLOTS:
+        if s <= hm:
+            slot = s
+        else:
+            break
+    return slot
 
 
 async def mcp_call(query: str, select_type: str, api_key: str) -> dict:
@@ -621,6 +681,240 @@ def _fetch_fundamental(code: str):
     return ttm, debt0, f"{y0}-{m0:02d}"
 
 
+
+# ============ 腾讯批量行情补全（妙想选股 + 腾讯行情）============
+TX_FIELDS = {
+    "现价(元)": 3, "昨收(元)": 4, "今开(元)": 5, "最高(元)": 33, "最低(元)": 34,
+    "成交额(万)": 37, "换手率(%)": 38, "市盈率TTM": 39, "振幅(%)": 43,
+    "流通市值(亿)": 44, "总市值(亿)": 45, "市净率": 46, "量比": 49,
+    "涨速(%)": 56,  # 腾讯行情字段 56：当日涨速（%）
+}
+
+# 写入主 CSV 的新列（腾讯补全）
+
+def tx_tx_prefix(code, plate=""):
+    p = plate or ""
+    if ("上交所" in p) or ("沪" in p) or ("科创" in p) or str(code).startswith("6"):
+        return "sh"
+    return "sz"
+
+
+def tx_fetch_batch(rows, timeout=8.0):
+    """一次批量请求补全所有股票行情。返回 {code: {字段: 值}}。
+    失败返回空 dict（best-effort，不阻断选股）。"""
+    import httpx
+    import re
+    if not rows:
+        return {}
+    # 构造批量查询：q=sh600519,sz000001,...
+    codes = []
+    for r in rows:
+        code = str(r.get("代码") or "").strip()
+        if not code:
+            continue
+        c6 = code.zfill(6) if code.isdigit() and len(code) < 6 else code
+        codes.append((c6, tx_tx_prefix(c6, r.get("上市板块"))))
+    if not codes:
+        return {}
+    qstr = ",".join(pre + c for c, pre in codes)
+    url = f"https://qt.gtimg.cn/q={qstr}"
+    try:
+        resp = httpx.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+                         timeout=timeout)
+        text = resp.text
+    except Exception as e:
+        print(f"[补全] 腾讯批量请求失败: {type(e).__name__}: {e}")
+        return {}
+    out = {}
+    # 解析每个 v_sh600519="1~贵州茅台~600519~..."
+    for m in re.finditer(r'v_(?:sh|sz)(\d{6})="([^"]*)"', text):
+        code, payload = m.group(1), m.group(2)
+        parts = payload.split("~")
+        if len(parts) < 50:
+            continue
+        d = {}
+        for field, idx in TX_FIELDS.items():
+            if idx < len(parts):
+                d[field] = parts[idx].strip()
+        out[code] = d
+    print(f"[补全] 腾讯批量返回 {len(out)}/{len(codes)} 只行情")
+    return out
+
+
+def tx_enrich_rows(rows, timeout=8.0):
+    """就地补全 rows 的行情字段（妙想池口径）。返回补全只数。"""
+    batch = tx_fetch_batch(rows, timeout=timeout)
+    n = 0
+    for r in rows:
+        code = str(r.get("代码") or "").strip()
+        c6 = code.zfill(6) if code.isdigit() and len(code) < 6 else code
+        d = batch.get(c6)
+        if not d:
+            continue
+        n += 1
+        # 只写腾讯独有的补全列；量比/换手/市值等妙想已有字段不覆盖（妙想是选股口径，更权威）
+        r["今开(元)"] = d.get("今开(元)", "")
+        r["昨收(元)"] = d.get("昨收(元)", "")
+        r["最高(元)"] = d.get("最高(元)", "")
+        r["最低(元)"] = d.get("最低(元)", "")
+        r["振幅(%)"] = d.get("振幅(%)", "")
+        r["成交额(万)"] = d.get("成交额(万)", "")
+        r["涨速(%)"] = d.get("涨速(%)", "")
+        r["市盈率TTM"] = d.get("市盈率TTM", "")
+        r["市净率"] = d.get("市净率", "")
+        r["流通市值(亿)"] = d.get("流通市值(亿)", "")
+        # 高于基准 = (现价 - 今开)/今开 *100
+        try:
+            price = float(d.get("现价(元)", 0) or 0)
+            op = float(d.get("今开(元)", 0) or 0)
+            if op > 0:
+                r["高于基准(%)"] = f"{(price - op) / op * 100:+.2f}"
+                r["基准价(元)"] = f"{op:.2f}"
+                r["当前价(元)"] = f"{price:.2f}"
+        except (ValueError, TypeError):
+            pass
+    return n
+
+
+# ---------------- 补充数据：所属行业 + 日线MACD ----------------
+# 数据源：
+#   - 所属行业：东财 F10 RPT_F10_BASIC_ORGINFO 的 EM2016 字段（如"食品饮料-饮料-白酒"），
+#     无鉴权，与主脚本基本面校验共用 datacenter.eastmoney.com（云端已验证可达）。
+#   - 日线MACD：腾讯日K线 web.ifzq.gtimg.cn/.../kline?param=...,day,,,60，
+#     自算 EMA12/EMA26 → DIF/DEA → MACD柱（2×(DIF-DEA)），无需鉴权。
+# 全部 best-effort：接口异常时留空，不阻断选股；按日缓存避免重复请求。
+
+_INDUSTRY_CACHE = {}   # code -> (日期, 行业字符串)
+_MACD_CACHE = {}       # code -> (日期, MACD柱字符串)
+
+
+def _fetch_industry(code):
+    """东财 F10 所属行业（EM2016 细分行业）。失败返回 ""。"""
+    today = now_shanghai().strftime("%Y-%m-%d")
+    cached = _INDUSTRY_CACHE.get(code)
+    if cached and cached[0] == today:
+        return cached[1]
+    secid = _secid(code)
+    url = ("https://datacenter.eastmoney.com/securities/api/data/v1/get"
+           "?reportName=RPT_F10_BASIC_ORGINFO"
+           "&columns=SECUCODE,EM2016"
+           f"&filter=(SECUCODE%3D%22{secid}%22)")
+    try:
+        r = httpx.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        data = ((r.json().get("result") or {}).get("data")) or []
+        ind = (data[0].get("EM2016") or "").strip() if data else ""
+    except Exception as e:
+        print(f"[行业] {code} 获取失败({type(e).__name__})，留空")
+        return ""
+    _INDUSTRY_CACHE[code] = (today, ind)
+    return ind
+
+
+def _fetch_macd(code, plate):
+    """腾讯日K线自算日线 MACD 柱值。返回带符号字符串（如 '-0.85'），失败返回 ""。"""
+    today = now_shanghai().strftime("%Y-%m-%d")
+    cached = _MACD_CACHE.get(code)
+    if cached and cached[0] == today:
+        return cached[1]
+    pre = tx_tx_prefix(code, plate)
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={pre}{code},day,,,60"
+    try:
+        r = httpx.get(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}, timeout=10)
+        day = (((r.json().get("data") or {}).get(f"{pre}{code}") or {}).get("day")) or []
+        closes = [float(x[2]) for x in day if len(x) >= 3]
+        if len(closes) < 26:
+            return ""
+        def ema(vals, n):
+            k = 2.0 / (n + 1)
+            e = vals[0]
+            out = [e]
+            for v in vals[1:]:
+                e = v * k + e * (1 - k)
+                out.append(e)
+            return out
+        dif = [a - b for a, b in zip(ema(closes, 12), ema(closes, 26))]
+        dea = ema(dif, 9)
+        macd_bar = 2 * (dif[-1] - dea[-1])
+        val = f"{macd_bar:+.2f}"
+    except Exception as e:
+        print(f"[MACD] {code} 计算失败({type(e).__name__})，留空")
+        return ""
+    _MACD_CACHE[code] = (today, val)
+    return val
+
+
+def enrich_extras(rows):
+    """就地为 rows 补全『所属行业』『日线MACD』『涨速』。
+    涨速已由 tx_enrich_rows 从腾讯批量行情补齐；本函数负责行业与 MACD。
+    best-effort，返回补全行业+MACD 的股票数（用于日志）。"""
+    n = 0
+    for r in rows:
+        code = (r.get("代码") or "").strip()
+        if not code:
+            continue
+        c6 = code.zfill(6) if code.isdigit() and len(code) < 6 else code
+        plate = r.get("上市板块", "")
+        try:
+            ind = _fetch_industry(c6)
+            macd = _fetch_macd(c6, plate)
+        except Exception as e:
+            print(f"[补全] {code} 行业/MACD 异常({type(e).__name__})，跳过")
+            continue
+        if ind:
+            r["所属行业"] = ind
+        if macd:
+            r["MACD"] = macd
+        if ind or macd:
+            n += 1
+    print(f"[补全] 行业/MACD 补全 {n}/{len(rows)} 只")
+    return n
+
+
+def backfill_extras(pool, force=False):
+    """对观察池已有行补填新字段（涨速/所属行业/MACD），供历史数据升级。
+    - 默认只补缺失字段的行；force=True 时全部重补。
+    - 涨速是实时值，历史行只补一次（首次获得即写入，之后不再刷新，避免污染冻结快照语义）。
+    - best-effort，不抛异常。返回补填行数。"""
+    rows = list(pool.values())
+    targets = [r for r in rows if force or not (r.get("所属行业") or "").strip()
+               or not (r.get("MACD") or "").strip() or not (r.get("涨速(%)") or "").strip()]
+    if not targets:
+        print("[重填] 所有行已有补充字段，无需重填")
+        return 0
+    print(f"[重填] 开始补填 {len(targets)} 行的 行业/MACD/涨速 ...")
+    n = 0
+    for r in targets:
+        code = (r.get("代码") or "").strip()
+        c6 = code.zfill(6) if code.isdigit() and len(code) < 6 else code
+        plate = r.get("上市板块", "")
+        changed = False
+        try:
+            if not (r.get("所属行业") or "").strip():
+                ind = _fetch_industry(c6)
+                if ind:
+                    r["所属行业"] = ind
+                    changed = True
+            if not (r.get("MACD") or "").strip():
+                macd = _fetch_macd(c6, plate)
+                if macd:
+                    r["MACD"] = macd
+                    changed = True
+            if not (r.get("涨速(%)") or "").strip():
+                # 涨速从腾讯批量行情单独取（复用 tx_fetch_batch）
+                d = tx_fetch_batch([{"代码": c6, "上市板块": plate}]).get(c6, {})
+                spd = d.get("涨速(%)", "")
+                if spd:
+                    r["涨速(%)"] = spd
+                    changed = True
+        except Exception as e:
+            print(f"[重填] {code} 异常({type(e).__name__})，跳过")
+            continue
+        if changed:
+            n += 1
+    print(f"[重填] 完成，补填 {n}/{len(targets)} 行")
+    return n
+
+
 def _fundamental_gate(rows):
     """对候选 rows（list[dict]，含"代码"列）做基本面硬校验，返回过滤后的列表。"""
     if not rows:
@@ -778,8 +1072,18 @@ def git_sync_after():
         _git(["reset", "--hard", "origin/main"])
         return True
     _git(["add", str(MASTER_CSV)])
+    # 辅助 CSV（5 份，随主 CSV 一起派生/提交）
+    for _n in AUX_CSV_NAMES:
+        _p = OUTPUT_DIR / _n
+        if _p.exists():
+            _git(["add", str(_p)])
     if MASTER_HTML.exists():
         _git(["add", str(MASTER_HTML)])
+    # 3 个辅助页面 HTML
+    for _n in ("盘中对比记录.html", "15分钟入选.html", "次日追踪.html"):
+        _p = OUTPUT_DIR / _n
+        if _p.exists():
+            _git(["add", str(_p)])
     if not _git(["commit", "-m", f"local: 更新观察池 {now_shanghai():%Y-%m-%d %H:%M}"]):
         # nothing to commit 也算成功
         return True
@@ -801,9 +1105,12 @@ def _merge_rows(pool, rows, now):
     语义：同一只票「同一日」多次命中 → 合并到当日行（刷新行情 + 计数 + 追加时间点）；
     跨日期再次命中（如 8.5 入选后 8.7 又入选）→ 按「代码+入选日期」新开一行，各自独立跟踪 T+1。
     历史行（之前日期的批次）保持冻结，仅由 track_followups 更新其 T+1 表现字段。"""
-    ts = now.strftime("%Y-%m-%d %H:%M")
+    # 命中时间点规整到固定 18 刻：无论实际几点触发（cron 可能延迟几分钟），
+    # 都归入不晚于它的最近固定刻，保证主 CSV 的时间点只会是 09:30/09:45/…/15:00。
+    slot = floor_to_slot(now)
+    ts = f"{now.strftime('%Y-%m-%d')} {slot}"
     date = now.strftime("%Y-%m-%d")
-    time = now.strftime("%H:%M")
+    time = slot
     added, updated = [], []
     for m in rows:
         code = m["代码"]
@@ -934,7 +1241,7 @@ def render_html(pool):
                                  x.get("代码") or ""))
     MASTER_HTML.parent.mkdir(parents=True, exist_ok=True)
     n = len(HTML_COLS)
-    header_cells = "".join(f"<th>{_esc(c)}</th>" for c in HTML_COLS)
+    header_cells = "".join(f"<th>{_esc(disp_col(c))}</th>" for c in HTML_COLS)
 
     body_rows = []
     prev_date = None
@@ -1240,6 +1547,656 @@ td.down,.down{{color:var(--green);font-weight:700}}
 
 
 
+
+# ============ 辅助页面自动生成（入选池 / 15分钟 / 次日追踪）============
+# 从主 CSV 渲染 3 个辅助页的 tbody，复用现有 HTML 骨架（样式/表头/导航/JS 不变）。
+# 由 main() 在数据变化时调用，与主页面一起 git 提交。
+AUX_DASH = "—"
+
+
+def aux_esc(v):
+    import html
+    return html.escape("" if v is None else str(v), quote=False)
+
+
+def aux_num_class(v):
+    """返回涨跌 CSS class：正数 up(红) 负数 down(绿) 空/0 空。"""
+    s = str(v or "").strip().replace("%", "").replace("+", "")
+    if not s:
+        return ""
+    try:
+        f = float(s)
+    except ValueError:
+        return ""
+    return "up" if f > 0 else ("down" if f < 0 else "")
+
+
+def aux_num_cell(v, suffix=""):
+    """带涨跌配色的数值单元格。"""
+    txt = aux_esc(v) if (v not in (None, "")) else AUX_DASH
+    if suffix and v not in (None, ""):
+        txt += suffix
+    c = aux_num_class(v)
+    return f'<td class="{c}">{txt}</td>' if c else f"<td>{txt}</td>"
+
+
+def aux_plain(v):
+    s = "" if v is None else str(v).strip()
+    return AUX_DASH if s == "" else aux_esc(s)
+
+
+def aux_hhmm(v):
+    """时间显示：有日期分组的页面行内只写 HH:MM，不重复日期。
+    支持单值 '2026-12-01 09:30:00'、'09:30'，以及分号/空格分隔的时刻列表。"""
+    s = "" if v is None else str(v).strip()
+    if not s:
+        return AUX_DASH
+    # 从串里抓所有 HH:MM（可能带秒），只保留时刻部分
+    times = re.findall(r"(\d{1,2}:\d{2})(?::\d{2})?", s)
+    if not times:
+        return aux_esc(s)
+    # 规整成两位小时
+    times = [f"{int(t.split(':')[0]):02d}:{t.split(':')[1]}" for t in times]
+    return aux_esc(";".join(times))
+
+
+def aux_load_rows():
+    if not MASTER_CSV.exists():
+        return []
+    with MASTER_CSV.open(encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def aux_sort_rows(rows):
+    return sorted(rows, key=lambda r: (r.get("首次入选日期") or "",
+                                       r.get("首次入选时间") or "",
+                                       r.get("代码") or ""))
+
+
+def aux_all_dates(rows):
+    """返回按时间正序的去重日期列表。"""
+    seen = []
+    for r in rows:
+        d = (r.get("首次入选日期") or "").strip() or "未知日期"
+        if d not in seen:
+            seen.append(d)
+    return sorted(seen)
+
+
+def aux_norm_code(code):
+    """把主 CSV 的纯数字代码补齐到 6 位（2594 → 002594），与原页面/东财链接一致。"""
+    c = (code or "").strip()
+    return c.zfill(6) if c.isdigit() and len(c) < 6 else c
+
+
+def aux_quote_link(code, name):
+    code = aux_norm_code(code)
+    name = name or code or AUX_DASH
+    if not code:
+        return f"<td>{aux_esc(name)}</td>"
+    pre = "sh" if code.startswith(("6", "9")) else ("sz" if code.startswith(("0", "2", "3")) else "")
+    if not pre:
+        return f"<td>{aux_esc(name)}</td>"
+    href = f"https://quote.eastmoney.com/{pre}{code}.html"
+    return f'<td><a href="{href}" target="_blank" rel="noopener">{aux_esc(name)}</a></td>'
+
+
+def aux_date_row(datespan, label, col_count, extra=""):
+    return (f'<tr class="date-row" data-date="{aux_esc(label)}"><td colspan="{col_count}">'
+            f'<span class="cal">📅</span> {aux_esc(label)}'
+            f'{f"<span class=day-stat>{extra}</span>" if extra else ""}</td></tr>')
+
+
+def aux_head_row(cols):
+    return '<tr class="head-row">' + "".join(f"<th>{aux_esc(c)}</th>" for c in cols) + "</tr>"
+
+
+# ---------------- 入选池（盘中对比记录）----------------
+# 33 列：代码/名称/板块/记录日期/入选次数/首次时间/最近时间/时点明细/
+# 现价/当日涨幅/对比基准/基准价/高于基准/次日收盘/次日收盘价/次日最高/策略收益/跟踪状态/
+# 主力净流入/主力净占比/量比/换手率/成交额/振幅/涨速/MACD/15分MACD/
+# 所属行业/题材/市盈率/市净率/流通市值/总市值
+
+
+def aux_render_compare(rows):
+    COLS = 33
+    out = []
+    for d in aux_all_dates(rows):
+        day = [r for r in rows if ((r.get("首次入选日期") or "").strip() or "未知日期") == d]
+        out.append(aux_date_row(d, d, COLS, f"{len(day)} 只"))
+        for r in day:
+            cells = []
+            cells.append(f"<td>{aux_norm_code(r.get('代码'))}</td>")
+            cells.append(aux_quote_link(r.get("代码"), r.get("名称")))
+            cells.append(f"<td>{aux_plain(r.get('上市板块'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('首次入选日期'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('入选次数'))}</td>")
+            # 时间列：有日期分组，行内只写时刻（不重复日期）
+            cells.append(f"<td>{aux_hhmm(r.get('首次入选时间'))}</td>")
+            pts = [p for p in (r.get("入选扫描时间点") or "").split(";") if p.strip()]
+            recent = pts[-1] if pts else AUX_DASH
+            cells.append(f"<td>{aux_hhmm(recent)}</td>")
+            cells.append(f'<td class="tp-cell">' +
+                         "".join(f'<span class="tp">{aux_hhmm(p.strip())}</span>' for p in pts) +
+                         "</td>")
+            # 价格：现价用腾讯补全的当前价，当日涨幅用入选时涨跌幅（冻结快照）
+            cells.append(aux_num_cell(r.get("当前价(元)") or r.get("入选价(元)")))
+            cells.append(aux_num_cell(r.get("入选时涨跌幅(%)"), "%"))
+            cells.append(f"<td>开盘价</td>")           # 对比基准
+            cells.append(aux_num_cell(r.get("基准价(元)")))      # 基准价（腾讯今开）
+            cells.append(aux_num_cell(r.get("高于基准(%)"), "%"))  # 高于基准
+            # 次日表现
+            cells.append(aux_num_cell(r.get("次日_收盘涨跌幅"), "%"))
+            cells.append(aux_num_cell(r.get("次日_收盘价(元)")))
+            cells.append(aux_num_cell(r.get("次日_最高涨跌幅"), "%"))
+            cells.append(aux_num_cell(r.get("策略收益_次日收盘(%)"), "%"))
+            cells.append(f"<td>{aux_plain(r.get('次日_跟踪状态'))}</td>")
+            # 资金（腾讯批量接口无主力资金字段 → —）
+            cells.append(f"<td>{AUX_DASH}</td>")
+            cells.append(f"<td>{AUX_DASH}</td>")
+            # 量能（腾讯补全）
+            cells.append(f"<td>{aux_plain(r.get('量比'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('换手率(%)'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('成交额(万)'))}</td>")
+            # 弹性（振幅、涨速均由腾讯补全）
+            cells.append(aux_num_cell(r.get("振幅(%)"), "%"))
+            cells.append(aux_num_cell(r.get("涨速(%)"), "%"))
+            # 趋势（日线MACD 由腾讯日K线自算；15分钟MACD 暂无稳定源 → —）
+            cells.append(aux_num_cell(r.get("MACD")))
+            cells.append(f"<td>{AUX_DASH}</td>")
+            # 题材（所属行业由东财 F10 补全；概念题材暂无稳定源 → —）
+            cells.append(f"<td>{aux_plain(r.get('所属行业'))}</td>")
+            cells.append(f"<td>{AUX_DASH}</td>")
+            # 估值（腾讯补全：市盈率/市净率/流通市值；总市值妙想有）
+            cells.append(f"<td>{aux_plain(r.get('市盈率TTM'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('市净率'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('流通市值(亿)'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('总市值'))}</td>")
+            assert len(cells) == COLS, f"入选池列数错误 {len(cells)} != {COLS}"
+            out.append(f'<tr class="data-row" data-date="{aux_esc(d)}">' + "".join(cells) + "</tr>")
+    return "\n".join(out)
+
+
+# ---------------- 15分钟入选 ----------------
+# 13 列：代码/名称/记录日期/入选次数/时点明细/最近入选时间/现价/当日涨幅/基准/基准价/高于基准/行业/题材
+
+
+def aux_render_15min(rows):
+    """固定 18 刻快照视图：按日期 → 固定刻分组，每刻列出该刻命中的股票。
+
+    数据源仍是主 CSV；「入选扫描时间点」里只会出现 18 个固定刻（抓取时已规整）。
+    这里按 FIXED_SLOTS 顺序逐刻扫描，某刻无命中则不显示该刻分组。
+    """
+    COLS = 11
+    # 日期 → 时刻 → 该刻命中的行
+    out = []
+    for d in aux_all_dates(rows):
+        day = [r for r in rows if ((r.get("首次入选日期") or "").strip() or "未知日期") == d]
+        # 收集本日所有命中，按固定刻归桶
+        slot_rows = {s: [] for s in FIXED_SLOTS}
+        for r in day:
+            pts = []
+            for p in (r.get("入选扫描时间点") or "").split(";"):
+                p = p.strip()
+                if not p:
+                    continue
+                # 时间点形如 "2026-12-01 09:30" 或 "09:30"，取 HH:MM
+                hm = p[-5:] if len(p) >= 5 else p
+                if hm in slot_rows:
+                    pts.append(hm)
+            for s in set(pts):
+                slot_rows[s].append(r)
+        day_total = sum(len(v) for v in slot_rows.values())
+        out.append(aux_date_row(d, d, COLS, f"{day_total} 只命中"))
+        for s in FIXED_SLOTS:
+            bucket = slot_rows[s]
+            if not bucket:
+                continue
+            # 时刻分组行：复用 date-row 样式，展示固定刻 + 命中数
+            out.append(
+                f'<tr class="date-row slot-row" data-date="{aux_esc(d)}">'
+                f'<td colspan="{COLS}"><span class="cal">⏱</span> {aux_esc(s)}'
+                f'<span class="day-stat">{len(bucket)} 只命中</span></td></tr>'
+            )
+            for r in bucket:
+                cells = []
+                cells.append(f"<td>{aux_norm_code(r.get('代码'))}</td>")
+                cells.append(aux_quote_link(r.get("代码"), r.get("名称")))
+                cells.append(aux_num_cell(r.get("当前价(元)") or r.get("入选价(元)")))
+                cells.append(aux_num_cell(r.get("入选时涨跌幅(%)"), "%"))
+                cells.append(aux_num_cell(r.get("振幅(%)"), "%"))
+                cells.append(aux_num_cell(r.get("涨速(%)"), "%"))
+                cells.append(f"<td>开盘价</td>")
+                cells.append(aux_num_cell(r.get("基准价(元)")))       # 基准价（腾讯今开）
+                cells.append(aux_num_cell(r.get("高于基准(%)"), "%"))  # 高于基准
+                cells.append(f"<td>{aux_plain(r.get('所属行业'))}</td>")  # 行业（东财 F10）
+                cells.append(f"<td>{AUX_DASH}</td>")            # 题材（暂无稳定源）
+                assert len(cells) == COLS, f"15分钟列数错误 {len(cells)} != {COLS}"
+                out.append(f'<tr class="data-row" data-date="{aux_esc(d)}">' + "".join(cells) + "</tr>")
+    return "\n".join(out)
+
+
+# ---------------- 次日追踪 ----------------
+# 16 列：代码/名称/入选价/入选涨幅/跟踪日期/跟踪状态/开盘/午间/收盘/收盘价/最高/最低/形态/策略收盘/策略最高/策略最低
+
+
+def aux_render_t1(rows):
+    COLS = 16
+    # 只保留有 T+1 跟踪数据的行
+    t1 = [r for r in rows if (r.get("次日_跟踪状态") or "").strip()
+          or (r.get("次日_收盘涨跌幅") or "").strip()]
+    out = []
+    # 按跟踪日期分组
+    groups = {}
+    for r in t1:
+        d = (r.get("次日_跟踪日期") or "").strip() or "待跟踪"
+        groups.setdefault(d, []).append(r)
+    for d in sorted(groups):
+        day = groups[d]
+        out.append(aux_date_row(d, d, COLS, f"{len(day)} 只"))
+        for r in day:
+            cells = []
+            cells.append(f"<td>{aux_norm_code(r.get('代码'))}</td>")
+            cells.append(aux_quote_link(r.get("代码"), r.get("名称")))
+            cells.append(f"<td>{aux_plain(r.get('入选价(元)'))}</td>")
+            cells.append(aux_num_cell(r.get("入选时涨跌幅(%)"), "%"))
+            cells.append(f"<td>{aux_plain(r.get('次日_跟踪日期'))}</td>")
+            cells.append(f"<td>{aux_plain(r.get('次日_跟踪状态'))}</td>")
+            cells.append(aux_num_cell(r.get("次日_开盘涨跌幅"), "%"))
+            cells.append(aux_num_cell(r.get("次日_午间涨跌幅"), "%"))
+            cells.append(aux_num_cell(r.get("次日_收盘涨跌幅"), "%"))
+            cells.append(f"<td>{aux_plain(r.get('次日_收盘价(元)'))}</td>")
+            cells.append(aux_num_cell(r.get("次日_最高涨跌幅"), "%"))
+            cells.append(aux_num_cell(r.get("次日_最低涨跌幅"), "%"))
+            cells.append(f"<td>{aux_plain(r.get('次日_形态'))}</td>")
+            cells.append(aux_num_cell(r.get("策略收益_次日收盘(%)"), "%"))
+            cells.append(aux_num_cell(r.get("策略收益_次日最高(%)"), "%"))
+            cells.append(aux_num_cell(r.get("策略收益_次日最低(%)"), "%"))
+            assert len(cells) == COLS, f"次日追踪列数错误 {len(cells)} != {COLS}"
+            out.append(f'<tr class="data-row" data-date="{aux_esc(d)}">' + "".join(cells) + "</tr>")
+    return "\n".join(out)
+
+
+def aux_update_stats(html, rows):
+    """重算次日追踪顶部的 4 个统计卡片。"""
+    t1 = [r for r in rows if (r.get("次日_跟踪状态") or "").strip()
+          or (r.get("次日_收盘涨跌幅") or "").strip()]
+    done = [r for r in t1 if r.get("次日_跟踪状态") in ("已跟踪", "已补抓")]
+    def vals(key):
+        out = []
+        for r in done:
+            s = str(r.get(key) or "").strip()
+            if s:
+                try:
+                    out.append(float(s))
+                except ValueError:
+                    pass
+        return out
+    closes = vals("次日_收盘涨跌幅")
+    strats = vals("策略收益_次日收盘(%)")
+    avg_close = sum(closes) / len(closes) if closes else 0
+    avg_strat = sum(strats) / len(strats) if strats else 0
+    win = (sum(1 for x in strats if x > 0) / len(strats) * 100) if strats else 0
+    stats = {
+        "已跟踪": str(len(done)),
+        "次日平均涨幅": f"{avg_close:+.2f}%",
+        "策略平均收益": f"{avg_strat:+.2f}%",
+        "策略胜率": f"{win:.1f}%",
+    }
+    for k, v in stats.items():
+        # 匹配 <div class="k">K</div><div class="v">任意</div>
+        pat = re.compile(r'(<div class="k">' + re.escape(k) + r'</div>\s*<div class="v">)[^<]*(</div>)')
+        html = pat.sub(lambda m: m.group(1) + v + m.group(2), html, count=1)
+    return html
+
+
+
+
+# ============ 辅助 CSV 派生（统一用主 CSV 妙想池）============
+# 从 观察池_累计.csv 确定性派生 5 份 CSV，全部随主脚本自动更新。
+AUX_CSV_NAMES = [
+    "盘中命中明细_流水.csv", "15分钟入选_流水.csv", "盘中对比记录_累计.csv",
+    "次日追踪.csv", "数据统计_每日汇总.csv",
+]
+
+FLOW_COLS = ["记录日期", "触发时间", "检测档位", "对比基准", "基准价(元)",
+             "代码", "名称", "当日涨幅(%)", "当前价(元)", "高于基准(%)"]
+
+COMPARE_COLS = [
+    "代码", "名称", "上市板块", "记录日期", "入选次数", "首次入选时间", "最近入选时间", "入选时点明细",
+    "当前价(元)", "当日涨幅(%)", "对比基准", "基准价(元)", "高于基准(%)",
+    "量比", "换手率(%)", "成交额(万)", "振幅(%)", "涨速(%)",
+    "主力净流入(万)", "主力净占比(%)", "MACD", "15分钟MACD",
+    "所属行业", "概念题材", "市盈率TTM", "市净率", "流通市值(亿)", "总市值(亿)",
+]
+
+T1_COLS = [
+    "代码", "名称", "入选价(元)", "入选时涨跌幅(%)", "首次入选日期",
+    "次日_跟踪状态", "次日_跟踪日期", "次日_开盘涨跌幅", "次日_午间涨跌幅",
+    "次日_收盘涨跌幅", "次日_收盘价(元)", "次日_最高涨跌幅", "次日_最低涨跌幅",
+    "次日_形态", "策略收益_次日收盘(%)", "策略收益_次日最高(%)", "策略收益_次日最低(%)",
+]
+
+STAT_COLS = ["日期", "命中条数", "命中股票数", "新增股票数", "平均入选涨幅(%)",
+             "次日已跟踪数", "次日平均涨幅(%)", "次日策略收益(%)", "次日胜率(%)"]
+
+
+def cd__norm_code(code):
+    c = (code or "").strip()
+    return c.zfill(6) if c.isdigit() and len(c) < 6 else c
+
+
+def cd__f(v):
+    """转 float，失败返回 None。"""
+    s = str(v or "").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def cd__fmt(v, nd=2):
+    f = cd__f(v)
+    return "" if f is None else f"{f:.{nd}f}"
+
+
+def cd_load_master(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def cd__floor15(dt):
+    """把时间点向下归入所在的 15 分钟窗口起点（09:35→09:30, 09:45→09:45）。"""
+    q = (dt.minute // 15) * 15
+    return dt.replace(minute=q, second=0, microsecond=0)
+
+
+def cd__parse_points(r):
+    """解析入选扫描时间点 → [(date, HH:MM, 15分钟窗口HH:MM), ...]。
+    主 CSV 的『入选扫描时间点』形如『09:35;09:40』（时间，日期取首次入选日期），
+    也兼容『YYYY-MM-DD HH:MM;...』。窗口用于 15 分钟档聚合。
+    """
+    out = []
+    base_date = (r.get("首次入选日期") or "").strip()
+    first_tm = (r.get("首次入选时间") or "").strip() or "09:35"
+    raw = (r.get("入选扫描时间点") or "").strip()
+    if not raw:
+        if base_date:
+            try:
+                t = datetime.strptime(first_tm[:5], "%H:%M")
+                w = cd__floor15(t).strftime("%H:%M")
+                out.append((base_date, first_tm[:5], w))
+            except ValueError:
+                pass
+        return out
+    for seg in raw.split(";"):
+        seg = seg.strip()[:16]
+        if not seg:
+            continue
+        dt = None
+        try:
+            dt = datetime.strptime(seg, "%Y-%m-%d %H:%M")
+        except ValueError:
+            pass
+        if dt is None:
+            try:
+                t = datetime.strptime(seg[:5], "%H:%M")
+                if base_date:
+                    d = datetime.strptime(base_date, "%Y-%m-%d")
+                    dt = d.replace(hour=t.hour, minute=t.minute)
+            except ValueError:
+                pass
+        if dt is None:
+            continue
+        out.append((dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M"),
+                    cd__floor15(dt).strftime("%H:%M")))
+    if not out and base_date:
+        try:
+            t = datetime.strptime(first_tm[:5], "%H:%M")
+            out.append((base_date, first_tm[:5], cd__floor15(t).strftime("%H:%M")))
+        except ValueError:
+            pass
+    return out
+
+
+def cd_derive_flows(rows):
+    """盘中命中明细流水（5分钟粒度）+ 15分钟档流水（按15分钟窗口去重）。"""
+    all_flow, flow15, seen15 = [], [], set()
+    for r in rows:
+        code = cd__norm_code(r.get("代码"))
+        name = (r.get("名称") or "").strip()
+        pct = cd__fmt(r.get("入选时涨跌幅(%)"))
+        price = cd__fmt(r.get("入选价(元)"))
+        for date, tm, win in cd__parse_points(r):
+            rec = {
+                "记录日期": date, "触发时间": f"{date} {tm}:00", "检测档位": "5分钟档",
+                "对比基准": "开盘价", "基准价(元)": "", "代码": code, "名称": name,
+                "当日涨幅(%)": pct, "当前价(元)": price, "高于基准(%)": "",
+            }
+            all_flow.append(rec)
+            key = (date, win, code)
+            if key not in seen15:
+                seen15.add(key)
+                rec15 = dict(rec)
+                rec15["检测档位"] = "15分钟档"
+                rec15["触发时间"] = f"{date} {win}:00"
+                flow15.append(rec15)
+    all_flow.sort(key=lambda x: (x["触发时间"], x["代码"]))
+    flow15.sort(key=lambda x: (x["触发时间"], x["代码"]))
+    return all_flow, flow15
+
+
+def cd_derive_compare(rows):
+    """盘中对比记录累计：每只票（按代码）聚合一行。"""
+    groups = OrderedDict()
+    for r in rows:
+        code = cd__norm_code(r.get("代码"))
+        if not code:
+            continue
+        if code not in groups:
+            groups[code] = []
+        groups[code].append(r)
+    out = []
+    for code, recs in groups.items():
+        recs = sorted(recs, key=lambda x: (x.get("首次入选日期") or "", x.get("首次入选时间") or ""))
+        latest = recs[-1]
+        name = (latest.get("名称") or "").strip()
+        dates = [(x.get("首次入选日期") or "").strip() for x in recs if x.get("首次入选日期")]
+        first_date = dates[0] if dates else ""
+        # 入选次数合计
+        try:
+            total_hits = sum(int(float(x.get("入选次数") or 1)) for x in recs)
+        except ValueError:
+            total_hits = len(recs)
+        all_points = []
+        for x in recs:
+            for d, tm, win in cd__parse_points(x):
+                all_points.append(f"{tm}({('15' if tm == win else '5')})")
+        # 去重保序
+        seen = set()
+        points = []
+        for p in all_points:
+            if p not in seen:
+                seen.add(p)
+                points.append(p)
+        first_tm = (recs[0].get("首次入选时间") or "").strip()
+        last_tm = all_points[-1][:5] if all_points else ""
+        mv = cd__fmt(latest.get("总市值"))
+        try:
+            mv_yi = f"{float(mv)/1e8:.1f}" if mv else ""
+        except ValueError:
+            mv_yi = ""
+        out.append({
+            "代码": code, "名称": name, "上市板块": (latest.get("上市板块") or "").strip(),
+            "记录日期": first_date, "入选次数": str(total_hits),
+            "首次入选时间": first_tm, "最近入选时间": last_tm,
+            "入选时点明细": ";".join(points),
+            "当前价(元)": cd__fmt(latest.get("入选价(元)")),
+            "当日涨幅(%)": cd__fmt(latest.get("入选时涨跌幅(%)")),
+            "对比基准": "开盘价", "基准价(元)": "", "高于基准(%)": "",
+            "量比": (latest.get("量比") or "").strip(),
+            "换手率(%)": (latest.get("换手率(%)") or "").strip(),
+            "成交额(万)": (latest.get("成交额(万)") or "").strip(),
+            "振幅(%)": (latest.get("振幅(%)") or "").strip(),
+            "涨速(%)": (latest.get("涨速(%)") or "").strip(),
+            "主力净流入(万)": "", "主力净占比(%)": "",
+            "MACD": (latest.get("MACD") or "").strip(), "15分钟MACD": "",
+            "所属行业": (latest.get("所属行业") or "").strip(), "概念题材": "",
+            "市盈率TTM": "", "市净率": "",
+            "流通市值(亿)": "", "总市值(亿)": mv_yi,
+        })
+    out.sort(key=lambda x: (x["记录日期"], x["代码"]))
+    return out
+
+
+def cd_derive_t1(rows):
+    """次日追踪明细：仅有 T+1 数据的行。"""
+    out = []
+    for r in rows:
+        status = (r.get("次日_跟踪状态") or "").strip()
+        close_pct = (r.get("次日_收盘涨跌幅") or "").strip()
+        if not status and not close_pct:
+            continue
+        out.append({
+            "代码": cd__norm_code(r.get("代码")), "名称": (r.get("名称") or "").strip(),
+            "入选价(元)": cd__fmt(r.get("入选价(元)")),
+            "入选时涨跌幅(%)": cd__fmt(r.get("入选时涨跌幅(%)")),
+            "首次入选日期": (r.get("首次入选日期") or "").strip(),
+            "次日_跟踪状态": status, "次日_跟踪日期": (r.get("次日_跟踪日期") or "").strip(),
+            "次日_开盘涨跌幅": cd__fmt(r.get("次日_开盘涨跌幅")),
+            "次日_午间涨跌幅": cd__fmt(r.get("次日_午间涨跌幅")),
+            "次日_收盘涨跌幅": cd__fmt(r.get("次日_收盘涨跌幅")),
+            "次日_收盘价(元)": "",
+            "次日_最高涨跌幅": cd__fmt(r.get("次日_最高涨跌幅")),
+            "次日_最低涨跌幅": cd__fmt(r.get("次日_最低涨跌幅")),
+            "次日_形态": (r.get("次日_形态") or "").strip(),
+            "策略收益_次日收盘(%)": cd__fmt(r.get("策略收益_次日收盘(%)")),
+            "策略收益_次日最高(%)": cd__fmt(r.get("策略收益_次日最高(%)")),
+            "策略收益_次日最低(%)": cd__fmt(r.get("策略收益_次日最低(%)")),
+        })
+    out.sort(key=lambda x: (x["次日_跟踪日期"], x["代码"]))
+    return out
+
+
+def cd_derive_stats(rows, flow15):
+    """每日统计汇总。命中条数用 15 分钟档流水；新增股票数按首次入选日期。"""
+    by_date = defaultdict(lambda: {"hits": 0, "codes": set(), "new": 0,
+                                    "pcts": [], "t1_done": 0, "t1_closes": [], "t1_strats": []})
+    for rec in flow15:
+        d = rec["记录日期"]
+        by_date[d]["hits"] += 1
+        by_date[d]["codes"].add(rec["代码"])
+        p = cd__f(rec.get("当日涨幅(%)"))
+        if p is not None:
+            by_date[d]["pcts"].append(p)
+    # 新增股票数：按主 CSV 的首次入选日期去重代码
+    new_seen = defaultdict(set)
+    for r in rows:
+        d = (r.get("首次入选日期") or "").strip()
+        if d:
+            new_seen[d].add(cd__norm_code(r.get("代码")))
+    for r in rows:
+        d = (r.get("首次入选日期") or "").strip()
+        if not d:
+            continue
+        if (r.get("次日_跟踪状态") or "").strip() in ("已跟踪", "已补抓"):
+            by_date[d]["t1_done"] += 1
+            c = cd__f(r.get("次日_收盘涨跌幅"))
+            s = cd__f(r.get("策略收益_次日收盘(%)"))
+            if c is not None:
+                by_date[d]["t1_closes"].append(c)
+            if s is not None:
+                by_date[d]["t1_strats"].append(s)
+    out = []
+    for d in sorted(by_date):
+        s = by_date[d]
+        avg_pct = sum(s["pcts"]) / len(s["pcts"]) if s["pcts"] else 0
+        avg_close = sum(s["t1_closes"]) / len(s["t1_closes"]) if s["t1_closes"] else 0
+        avg_strat = sum(s["t1_strats"]) / len(s["t1_strats"]) if s["t1_strats"] else 0
+        win = (sum(1 for x in s["t1_strats"] if x > 0) / len(s["t1_strats"]) * 100) if s["t1_strats"] else 0
+        out.append({
+            "日期": d, "命中条数": str(s["hits"]), "命中股票数": str(len(s["codes"])),
+            "新增股票数": str(len(new_seen.get(d, set()))),
+            "平均入选涨幅(%)": f"{avg_pct:+.2f}",
+            "次日已跟踪数": str(s["t1_done"]),
+            "次日平均涨幅(%)": f"{avg_close:+.2f}",
+            "次日策略收益(%)": f"{avg_strat:+.2f}",
+            "次日胜率(%)": f"{win:.1f}",
+        })
+    return out
+
+
+def cd__write_csv(path, cols, rows):
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({c: r.get(c, "") for c in cols})
+
+
+def cd_derive_all(master_csv, out_dir):
+    """主入口：从主 CSV 派生 5 份 CSV 到 out_dir，返回 {文件名: 行数}。"""
+    import os
+    rows = cd_load_master(master_csv)
+    flow_all, flow15 = cd_derive_flows(rows)
+    compare = cd_derive_compare(rows)
+    t1 = cd_derive_t1(rows)
+    stats = cd_derive_stats(rows, flow15)
+    result = {
+        "盘中命中明细_流水.csv": (FLOW_COLS, flow_all),
+        "15分钟入选_流水.csv": (FLOW_COLS, flow15),
+        "盘中对比记录_累计.csv": (COMPARE_COLS, compare),
+        "次日追踪.csv": (T1_COLS, t1),
+        "数据统计_每日汇总.csv": (STAT_COLS, stats),
+    }
+    summary = {}
+    for fname, (cols, data) in result.items():
+        cd__write_csv(os.path.join(out_dir, fname), cols, data)
+        summary[fname] = len(data)
+    return summary
+
+
+def derive_aux_csvs():
+    """从主 CSV 派生 5 份辅助 CSV。返回 {文件名: 行数}。"""
+    try:
+        summary = cd_derive_all(str(MASTER_CSV), str(OUTPUT_DIR))
+        print(f"[CSV] 辅助派生完成: {summary}")
+        return summary
+    except Exception as e:
+        print(f"[CSV] 派生失败: {type(e).__name__}: {e}")
+        return {}
+
+
+AUX_PAGES = [
+    ("盘中对比记录.html", aux_render_compare, None),
+    ("15分钟入选.html", aux_render_15min, None),
+    ("次日追踪.html", aux_render_t1, aux_update_stats),
+]
+
+
+def render_aux_pages():
+    rows = aux_sort_rows(aux_load_rows())
+    for fname, renderer, stat_fn in AUX_PAGES:
+        path = OUTPUT_DIR / fname
+        if not path.exists():
+            print(f"[跳过] 模板不存在: {fname}")
+            continue
+        html = path.read_text(encoding="utf-8")
+        tbody = renderer(rows)
+        new_html, n = re.subn(r'(<tbody>).*?(</tbody>)',
+                              lambda m: m.group(1) + "\n" + tbody + "\n" + m.group(2),
+                              html, count=1, flags=re.S)
+        if n != 1:
+            print(f"[错误] {fname} 未找到 tbody，跳过")
+            continue
+        if stat_fn:
+            new_html = stat_fn(new_html, rows)
+        path.write_text(new_html, encoding="utf-8")
+        print(f"[更新] {fname}: {len(rows)} 条数据行")
+
+
 def _scan_once(pool, force):
     """单次扫描并合并；返回是否有命中。"""
     now = now_shanghai()
@@ -1256,8 +2213,21 @@ def _scan_once(pool, force):
     if not rows:
         print("[基本面] 候选全部被拦截，本轮无新增")
         return False
+    # 腾讯批量行情补全：一次请求补全行情字段（基准价/振幅/成交额/估值等），
+    # best-effort，失败不阻断选股
+    try:
+        tx_enrich_rows(rows)
+    except Exception as e:
+        print(f"[补全] 行情补全异常({type(e).__name__})，继续选股: {e}")
+    # 补充数据：所属行业（东财 F10）+ 日线MACD（腾讯日K线自算），best-effort
+    try:
+        enrich_extras(rows)
+    except Exception as e:
+        print(f"[补全] 行业/MACD 补全异常({type(e).__name__})，继续选股: {e}")
     added, updated = _merge_rows(pool, rows, now)
     print(f"[累计] 本次新增 {len(added)}: {added} | 刷新 {len(updated)}: {updated}")
+    # 飞书推送已独立为 feishu.yml：每 15 分钟从 CSV 读「15分钟入选页」同口径数据推送，
+    # 抓取流程只负责写盘，不推送，避免重复。
     return True
 
 
@@ -1760,6 +2730,8 @@ def main():
                     help="本地续期 EM_API_KEY（扫码一次，自动推送到仓库 Secret）")
     ap.add_argument("--no-push", action="store_true",
                     help="本地镜像模式：云端为主力时，本地只 pull 最新CSV供离线查看，不扫描不推送（避免与云端抢同一文件）")
+    ap.add_argument("--backfill", action="store_true",
+                    help="对观察池历史行补填新字段（涨速/所属行业/日线MACD）并重生成页面")
     args = ap.parse_args()
 
     global _NO_PUSH
@@ -1784,6 +2756,17 @@ def main():
         print("[跳过] git pull 失败，本轮不执行（避免基于旧数据写盘污染观察池），下次运行自动重试")
         return
     pool = load_master()
+
+    if args.backfill:
+        # 历史数据升级：只补新字段并重新生成，不扫描选股、不处理 T+1
+        backfill_extras(pool)
+        _write_pool(pool)
+        render_html(pool)
+        derive_aux_csvs()
+        render_aux_pages()
+        print(f"[重填完成] 观察池共 {len(pool)} 只，已重新生成 CSV 与 4 个页面")
+        git_sync_after()
+        return
 
     if args.loop:
         import time as _time
@@ -1811,6 +2794,8 @@ def main():
         _write_pool(pool)
         if _has_data_changes() or args.force:
             render_html(pool)
+            derive_aux_csvs()
+            render_aux_pages()
         else:
             # 收盘后空转：CSV 无实际变化 → 不重渲染 HTML（时间戳不动），工作区干净
             print("[跳过] CSV 数据无变化，HTML 保持原样（避免空转刷屏）")
@@ -1830,7 +2815,20 @@ def main():
             rows = run_screener()
             print(f"[结果] 本次命中 {len(rows)} 只")
             if rows:
-                _merge_rows(pool, rows, now)
+                # 与 _scan_once 保持一致：基本面排雷 + 腾讯行情补全 + 行业/MACD 补全
+                rows = _fundamental_gate(rows)
+                if rows:
+                    try:
+                        tx_enrich_rows(rows)
+                    except Exception as e:
+                        print(f"[补全] 行情补全异常({type(e).__name__})，继续: {e}")
+                    try:
+                        enrich_extras(rows)
+                    except Exception as e:
+                        print(f"[补全] 行业/MACD 异常({type(e).__name__})，继续: {e}")
+                    added, updated = _merge_rows(pool, rows, now)
+                    print(f"[累计] 本次新增 {len(added)}: {added} | 刷新 {len(updated)}: {updated}")
+                    # 飞书推送已独立为 feishu.yml，抓取流程不推送，避免重复。
         except MissingSecret as e:
             print(f"[致命] {e}")
             sys.exit(1)
@@ -1842,6 +2840,8 @@ def main():
     _write_pool(pool)
     if _has_data_changes() or args.force:
         render_html(pool)
+        derive_aux_csvs()
+        render_aux_pages()
     else:
         # 收盘后空转：CSV 无实际变化 → 不重渲染 HTML（时间戳不动），工作区干净
         print("[跳过] CSV 数据无变化，HTML 保持原样（避免空转刷屏）")
