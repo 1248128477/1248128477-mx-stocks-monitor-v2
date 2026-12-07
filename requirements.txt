@@ -1,3 +1,2 @@
-httpx>=0.28.1
-qrcode
-chinese_calendar>=1.9.0
+akshare>=1.20.46,<2.0.0
+pandas>=2.0.0

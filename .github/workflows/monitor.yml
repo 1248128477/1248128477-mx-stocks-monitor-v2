@@ -1,58 +1,38 @@
-name: 妙想选股观察池监控（云端）
+name: 5分钟扫描与当日新增推送
 
-concurrency:
-  group: monitor
-  cancel-in-progress: false
-
+# 原生 schedule 已停用。唯一触发源：cron-job.org POST workflow_dispatch。
 on:
-  # 原生 schedule 已停用：GitHub 定时在高峰会延迟甚至丢弃排队任务，不可靠。
-  # 改由 cron-job.org 每 15 分钟准点 POST workflow_dispatch 触发（18 个固定刻）。
-  # 如需恢复原生定时，取消下面 schedule 注释、并停掉 cron-job.org 的对应任务。
-  # schedule:
-  #   - cron: '30,45 1 * * 1-5'      # CST 09:30 / 09:45
-  #   - cron: '0,15,30,45 2 * * 1-5' # CST 10:00 / 10:15 / 10:30 / 10:45
-  #   - cron: '0,15,30 3 * * 1-5'    # CST 11:00 / 11:15 / 11:30
-  #   - cron: '0,15,30,45 5 * * 1-5' # CST 13:00 / 13:15 / 13:30 / 13:45
-  #   - cron: '0,15,30,45 6 * * 1-5' # CST 14:00 / 14:15 / 14:30 / 14:45
-  #   - cron: '0 7 * * 1-5'          # CST 15:00（收盘刻）
-  #   - cron: '20 7 * * 1-5'         # 收盘兜底 T+1（CST 15:20）
   workflow_dispatch:
     inputs:
+      now:
+        description: '手动补扫：北京时间 2026-12-08 10:30，留空用当前时间'
+        required: false
+        default: ''
       force:
-        description: '忽略交易时段守卫（测试用）'
+        description: '忽略 50 刻白名单（仅测试）'
         required: false
         default: 'false'
         type: boolean
 
 permissions:
   contents: write
-  issues: write
-  # 触发 pages.yml 部署需要 actions: write（REST API workflow_dispatch）
   actions: write
 
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
 jobs:
-  monitor:
+  scan:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           persist-credentials: true
-          # 注意：不要加 fetch-depth: 1！脚本冲突处理依赖 git pull --rebase，
-          # 浅克隆没有完整历史会导致 rebase 找不到 merge-base 而失败。
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Cache pip
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
 
       - name: Install dependencies
         run: pip install -r requirements.txt -q
@@ -62,24 +42,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Run monitor (固定刻单次快照)
+      - name: Run scan
         env:
-          EM_API_KEY: ${{ secrets.EM_API_KEY }}
+          SCAN_NOW: ${{ github.event.inputs.now || '' }}
+          FORCE: ${{ github.event.inputs.force == 'true' && '1' || '' }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python screener_monitor.py ${{ github.event.inputs.force == 'true' && '--force' || '' }}
-
-      - name: 触发 Pages 部署（数据已 push，立即重新部署网站）
-        # 云端 monitor 的 push 用 GITHUB_TOKEN，GitHub 防递归设计下不会触发 pages.yml 的 push 事件；
-        # schedule 触发又不稳定（实测 8/13 全天 0 次）。这里在 monitor 跑完后显式调用
-        # pages.yml 的 workflow_dispatch，让网站跟随每次云端扫描立即更新。
-        if: always()
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          curl -sS -X POST \
-            -H "Authorization: Bearer $GITHUB_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/pages.yml/dispatches" \
-            -d '{"ref":"main"}'
-          echo "已触发 pages.yml 部署"
+        run: python scripts/run_scan.py

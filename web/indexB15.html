@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B15</title><style>
+:root{--bg:#f1f5f9;--panel:#fff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--brand:#0f172a;--accent:#2563eb;--up:#d9001b;--down:#00a05a;--radius:12px;--shadow:0 6px 18px rgba(15,23,42,.08)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+header.brand{background:var(--brand);color:#fff;padding:16px 24px;display:flex;align-items:baseline;gap:14px}
+header.brand .logo{font-size:20px;font-weight:800;letter-spacing:.12em}
+header.brand .sub{color:#94a3b8;font-size:13px}
+nav{background:#1e293b;display:flex;gap:4px;padding:8px 16px;overflow-x:auto;white-space:nowrap}
+nav a{color:#cbd5e1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:600}
+nav a:hover{background:#334155;color:#fff}
+nav a.on{background:var(--accent);color:#fff}
+main{padding:18px 20px 40px}
+.toolbar{display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+.toolbar input{flex:1;min-width:240px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-size:14px}
+.toolbar .count{color:var(--muted)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.table-wrap{overflow:auto;max-height:72vh}
+table{border-collapse:collapse;width:100%;font-size:13px}
+thead th{position:sticky;top:0;z-index:2;background:#f8fafc;color:#475569;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+tbody td{padding:9px 12px;border-bottom:1px solid #f1f5f9;white-space:nowrap}
+tbody tr:hover{background:#f8fafc}
+tbody tr.slot-row td{background:linear-gradient(90deg,#e0f2fe,#f8fafc);font-weight:800;color:#0369a1;position:sticky;left:0}
+tbody tr.detail-row td{background:#f8fafc;white-space:normal;color:var(--muted);font-size:12px}
+.up{color:var(--up);font-weight:700}
+.down{color:var(--down);font-weight:700}
+a.stock-link{color:var(--accent);text-decoration:none;font-weight:700}
+button.detail-btn{border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer;padding:3px 8px;color:var(--muted)}
+.pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:16px}
+.pager button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 14px;cursor:pointer}
+.pager button:disabled{opacity:.45;cursor:not-allowed}
+footer{border-top:1px solid var(--line);padding:18px 24px;color:var(--muted);text-align:center;background:#fff}
+footer a{color:var(--accent);text-decoration:none;margin:0 8px}
+@media(max-width:768px){main{padding:12px 8px 30px}header.brand{padding:12px}nav{padding:6px}table{font-size:12px}}
+</style></head><body>
+<header class="brand"><div class="logo">MONITOR</div><div class="sub">A/B/C 条件监控</div></header>
+<nav><a href="indexA.html" class="">⏱ A5分钟</a><a href="indexA15.html" class="">⏱ A15分钟</a><a href="indexB.html" class="">⏱ B5分钟</a><a href="indexB15.html" class="on">⏱ B15分钟</a><a href="indexC.html" class="">⏱ C5分钟</a><a href="indexC15.html" class="">⏱ C15分钟</a></nav>
+<main><div class="toolbar"><input id="q" placeholder="搜索代码 / 名称 / 板块 / 日期"><span class="count" id="count"></span></div>
+<div class="panel"><div class="table-wrap"><table><thead><th>时刻</th><th>代码</th><th>名称</th><th>选股条件</th><th>现价(元)</th><th>当日涨幅(%)</th><th>振幅(%)</th><th>涨速(%)</th><th>基准价(元)</th><th>高于基准(%)</th><th>所属行业</th><th>概念题材</th><th>操作</th></thead><tbody id="tbody"></tbody></table></div></div>
+<div class="pager"><button id="prev">上一页</button><span id="pageinfo"></span><button id="next">下一页</button></div></main>
+<footer>数据源：<a href="./15分钟_csvB.csv">15分钟_csvB.csv</a> · 固定 18 刻 · 涨红跌绿</footer><script>
+const PAGE_SIZE = 100;
+const tbody = document.getElementById('tbody');
+const allRows = Array.from(tbody.querySelectorAll('tr'));
+const dataRows = allRows.filter(r => r.classList.contains('data-row'));
+const q = document.getElementById('q');
+const count = document.getElementById('count');
+const prev = document.getElementById('prev');
+const next = document.getElementById('next');
+const info = document.getElementById('pageinfo');
+let page = 1;
+
+function helpers(r){
+  const slot = r.previousElementSibling && r.previousElementSibling.classList.contains('slot-row') ? r.previousElementSibling : null;
+  const detail = r.nextElementSibling && r.nextElementSibling.classList.contains('detail-row') ? r.nextElementSibling : null;
+  return [slot, detail].filter(Boolean);
+}
+function apply(){
+  const term = q.value.trim().toLowerCase();
+  const matched = dataRows.filter(r => !term || r.dataset.search.toLowerCase().includes(term));
+  const pages = Math.max(1, Math.ceil(matched.length / PAGE_SIZE));
+  if (page > pages) page = pages;
+  const slice = matched.slice((page-1)*PAGE_SIZE, page*PAGE_SIZE);
+  const visible = new Set();
+  slice.forEach(r => { visible.add(r); helpers(r).forEach(x => visible.add(x)); });
+  allRows.forEach(r => r.style.display = visible.has(r) ? '' : 'none');
+  count.textContent = matched.length + ' 条记录';
+  info.textContent = page + ' / ' + pages;
+  prev.disabled = page <= 1;
+  next.disabled = page >= pages;
+}
+q.addEventListener('input', () => { page = 1; apply(); });
+prev.addEventListener('click', () => { if (page > 1) { page--; apply(); } });
+next.addEventListener('click', () => { page++; apply(); });
+document.querySelectorAll('.detail-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const row = btn.closest('tr').nextElementSibling;
+    if (row && row.classList.contains('detail-row')) row.style.display = row.style.display === 'none' ? '' : 'none';
+  });
+});
+function openQuote(code, link){
+  const c = String(code).padStart(6,'0');
+  const sh = /^[569]/.test(c);
+  const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  link.href = mobile
+    ? 'https://wap.eastmoney.com/quote/stock/' + (sh ? '1' : '0') + '.' + c + '.html'
+    : 'https://quote.eastmoney.com/' + (sh ? 'sh' : 'sz') + c + '.html';
+  return true;
+}
+apply();
+</script></body></html>

@@ -1,54 +1,38 @@
-name: 飞书 15 分钟推送（15分钟入选页同源）
+name: 15分钟卡片推送
 
-# 推送的就是「15分钟入选.html」页面里的数据：18 个固定刻，每刻读 CSV 取该刻命中的股票，
-# 发两张卡片（本次命中汇总 / 当日新增），格式 名称~代码~涨幅。
-# 抓取（monitor.yml）只写盘不推送，两者职责分离，不会重复。
-#
-# 定时说明：已停用原生 schedule（GitHub 定时高峰会延迟/丢弃排队任务，不可靠）。
-# 改由 cron-job.org 每 15 分钟准点 POST workflow_dispatch 触发，固定刻后 2 分钟推送，
-# 给抓取留写盘时间。两个任务（monitor 抓取 + feishu 推送）都走 cron-job.org，单源不双推。
-
-concurrency:
-  group: feishu-push
-  cancel-in-progress: false
-
+# 原生 schedule 已停用。唯一触发源：cron-job.org POST workflow_dispatch。
+# 固定刻后 2 分钟触发，抓取 workflow 只写数据不推本卡片。
 on:
-  # 原生 schedule 已停用，仅保留注释备查。如需恢复，取消注释并停掉 cron-job.org 任务。
-  # schedule:
-  #   # UTC = 北京 -8；推送设在固定刻后 2 分钟，等抓取写完 CSV。
-  #   - cron: '32,47 1 * * 1-5'      # CST 09:32 / 09:47
-  #   - cron: '2,17,32,47 2 * * 1-5' # CST 10:02 / 10:17 / 10:32 / 10:47
-  #   - cron: '2,17,32 3 * * 1-5'    # CST 11:02 / 11:17 / 11:32
-  #   - cron: '2,17,32,47 5 * * 1-5' # CST 13:02 / 13:17 / 13:32 / 13:47
-  #   - cron: '2,17,32,47 6 * * 1-5' # CST 14:02 / 14:17 / 14:32 / 14:47
-  #   - cron: '2 7 * * 1-5'          # CST 15:02
-  workflow_dispatch:    # cron-job.org 外部触发 + 手动测试
+  workflow_dispatch:
     inputs:
       now:
-        description: '手动补推用：指定固定刻（北京时间，如 2026-12-05 10:30，会自动截到最近刻）；留空则用当前时间'
+        description: '手动补推：北京时间 2026-12-08 10:32，留空用当前时间'
         required: false
         default: ''
 
 permissions:
   contents: read
 
+concurrency:
+  group: feishu-push
+  cancel-in-progress: false
+
 jobs:
   push:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: 推送飞书卡片
+      - name: Install dependencies
+        run: pip install -r requirements.txt -q
+
+      - name: Push 15-minute card
         env:
+          PUSH_NOW: ${{ github.event.inputs.now || '' }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
-          FEISHU_NOW: ${{ github.event.inputs.now || '' }}
-        run: python notify_feishu.py
+        run: python scripts/send_feishu.py

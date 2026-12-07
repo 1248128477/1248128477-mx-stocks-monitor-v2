@@ -1,19 +1,7 @@
-name: 部署观察池到 GitHub Pages
+name: 部署监控页面
 
+# 由抓取 workflow 在每次数据更新后 workflow_dispatch 触发；不保留 GitHub schedule。
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'mx_stocks_screener/观察池_累计.html'
-      - 'mx_stocks_screener/盘中对比记录.html'
-      - 'mx_stocks_screener/次日追踪.html'
-      - 'mx_stocks_screener/15分钟入选.html'
-      - 'mx_stocks_screener/15分钟入选_流水.csv'
-  # 定时兜底部署：GitHub 防递归设计下，云端 workflow 用 GITHUB_TOKEN 的 push
-  # 不会触发本 workflow（本地用户凭据 push 才会），导致网站停在最后一次
-  # 本地 push。加 schedule 后无论数据由谁推送，网站每 5 分钟自动拉最新 HTML 重新部署。
-  schedule:
-    - cron: '*/5 1-3,5-7 * * 1-5'   # 北京交易时段每 5 分钟（与 monitor 同步节奏）
   workflow_dispatch:
 
 permissions:
@@ -29,24 +17,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: 准备站点文件（html 作为首页）
+      - name: Prepare site
         run: |
           mkdir -p _site
-          cp "mx_stocks_screener/观察池_累计.html" "_site/index.html"
-          cp "mx_stocks_screener/观察池_累计.csv" "_site/观察池_累计.csv"
-          # 盘中对比记录页 + 数据（存在才复制）
-          [ -f "mx_stocks_screener/盘中对比记录.html" ] && cp "mx_stocks_screener/盘中对比记录.html" "_site/盘中对比记录.html" || true
-          [ -f "mx_stocks_screener/盘中对比记录_累计.csv" ] && cp "mx_stocks_screener/盘中对比记录_累计.csv" "_site/盘中对比记录_累计.csv" || true
-          [ -f "mx_stocks_screener/盘中命中明细_流水.csv" ] && cp "mx_stocks_screener/盘中命中明细_流水.csv" "_site/盘中命中明细_流水.csv" || true
-          [ -f "mx_stocks_screener/次日追踪.html" ] && cp "mx_stocks_screener/次日追踪.html" "_site/次日追踪.html" || true
-          [ -f "mx_stocks_screener/15分钟入选.html" ] && cp "mx_stocks_screener/15分钟入选.html" "_site/15分钟入选.html" || true
-          [ -f "mx_stocks_screener/15分钟入选_流水.csv" ] && cp "mx_stocks_screener/15分钟入选_流水.csv" "_site/15分钟入选_流水.csv" || true
+          cp web/*.html _site/
+          cp data/*.csv _site/
+          cp web/indexA.html _site/index.html
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
@@ -55,8 +35,5 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v4

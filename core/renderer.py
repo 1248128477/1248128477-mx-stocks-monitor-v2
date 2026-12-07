@@ -1,0 +1,196 @@
+"""Static HTML renderer for the six monitor pages."""
+
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+
+from config.settings import DATA_DIR, NAV_ITEMS, PAGES, PAGE_SIZE, SLOTS_18, WEB_DIR
+from core.data_store import read_csv
+
+DISPLAY_5 = [
+    "代码", "名称", "选股条件", "记录日期", "入选次数", "首次入选时间", "最近入选时间",
+    "现价(元)", "当日涨幅(%)", "基准价(元)", "高于基准(%)", "主力净流入(万)",
+    "量比", "换手率(%)", "成交额(万)", "振幅(%)", "MACD", "15分钟MACD",
+    "获利比例", "平均成本(元)", "90成本-低(元)", "90成本-高(元)",
+    "北向资金", "龙虎榜", "大宗交易", "所属行业", "概念题材",
+]
+DISPLAY_15 = [
+    "时刻", "代码", "名称", "选股条件", "现价(元)", "当日涨幅(%)", "振幅(%)",
+    "涨速(%)", "基准价(元)", "高于基准(%)", "所属行业", "概念题材",
+]
+
+CSS = """
+:root{--bg:#f1f5f9;--panel:#fff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--brand:#0f172a;--accent:#2563eb;--up:#d9001b;--down:#00a05a;--radius:12px;--shadow:0 6px 18px rgba(15,23,42,.08)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+header.brand{background:var(--brand);color:#fff;padding:16px 24px;display:flex;align-items:baseline;gap:14px}
+header.brand .logo{font-size:20px;font-weight:800;letter-spacing:.12em}
+header.brand .sub{color:#94a3b8;font-size:13px}
+nav{background:#1e293b;display:flex;gap:4px;padding:8px 16px;overflow-x:auto;white-space:nowrap}
+nav a{color:#cbd5e1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:600}
+nav a:hover{background:#334155;color:#fff}
+nav a.on{background:var(--accent);color:#fff}
+main{padding:18px 20px 40px}
+.toolbar{display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+.toolbar input{flex:1;min-width:240px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-size:14px}
+.toolbar .count{color:var(--muted)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.table-wrap{overflow:auto;max-height:72vh}
+table{border-collapse:collapse;width:100%;font-size:13px}
+thead th{position:sticky;top:0;z-index:2;background:#f8fafc;color:#475569;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+tbody td{padding:9px 12px;border-bottom:1px solid #f1f5f9;white-space:nowrap}
+tbody tr:hover{background:#f8fafc}
+tbody tr.slot-row td{background:linear-gradient(90deg,#e0f2fe,#f8fafc);font-weight:800;color:#0369a1;position:sticky;left:0}
+tbody tr.detail-row td{background:#f8fafc;white-space:normal;color:var(--muted);font-size:12px}
+.up{color:var(--up);font-weight:700}
+.down{color:var(--down);font-weight:700}
+a.stock-link{color:var(--accent);text-decoration:none;font-weight:700}
+button.detail-btn{border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer;padding:3px 8px;color:var(--muted)}
+.pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:16px}
+.pager button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 14px;cursor:pointer}
+.pager button:disabled{opacity:.45;cursor:not-allowed}
+footer{border-top:1px solid var(--line);padding:18px 24px;color:var(--muted);text-align:center;background:#fff}
+footer a{color:var(--accent);text-decoration:none;margin:0 8px}
+@media(max-width:768px){main{padding:12px 8px 30px}header.brand{padding:12px}nav{padding:6px}table{font-size:12px}}
+"""
+
+JS_TEMPLATE = """
+const PAGE_SIZE = __PAGE_SIZE__;
+const tbody = document.getElementById('tbody');
+const allRows = Array.from(tbody.querySelectorAll('tr'));
+const dataRows = allRows.filter(r => r.classList.contains('data-row'));
+const q = document.getElementById('q');
+const count = document.getElementById('count');
+const prev = document.getElementById('prev');
+const next = document.getElementById('next');
+const info = document.getElementById('pageinfo');
+let page = 1;
+
+function helpers(r){
+  const slot = r.previousElementSibling && r.previousElementSibling.classList.contains('slot-row') ? r.previousElementSibling : null;
+  const detail = r.nextElementSibling && r.nextElementSibling.classList.contains('detail-row') ? r.nextElementSibling : null;
+  return [slot, detail].filter(Boolean);
+}
+function apply(){
+  const term = q.value.trim().toLowerCase();
+  const matched = dataRows.filter(r => !term || r.dataset.search.toLowerCase().includes(term));
+  const pages = Math.max(1, Math.ceil(matched.length / PAGE_SIZE));
+  if (page > pages) page = pages;
+  const slice = matched.slice((page-1)*PAGE_SIZE, page*PAGE_SIZE);
+  const visible = new Set();
+  slice.forEach(r => { visible.add(r); helpers(r).forEach(x => visible.add(x)); });
+  allRows.forEach(r => r.style.display = visible.has(r) ? '' : 'none');
+  count.textContent = matched.length + ' 条记录';
+  info.textContent = page + ' / ' + pages;
+  prev.disabled = page <= 1;
+  next.disabled = page >= pages;
+}
+q.addEventListener('input', () => { page = 1; apply(); });
+prev.addEventListener('click', () => { if (page > 1) { page--; apply(); } });
+next.addEventListener('click', () => { page++; apply(); });
+document.querySelectorAll('.detail-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const row = btn.closest('tr').nextElementSibling;
+    if (row && row.classList.contains('detail-row')) row.style.display = row.style.display === 'none' ? '' : 'none';
+  });
+});
+function openQuote(code, link){
+  const c = String(code).padStart(6,'0');
+  const sh = /^[569]/.test(c);
+  const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  link.href = mobile
+    ? 'https://wap.eastmoney.com/quote/stock/' + (sh ? '1' : '0') + '.' + c + '.html'
+    : 'https://quote.eastmoney.com/' + (sh ? 'sh' : 'sz') + c + '.html';
+  return true;
+}
+apply();
+"""
+
+TEMPLATE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title><style>__CSS__</style></head><body>
+<header class="brand"><div class="logo">MONITOR</div><div class="sub">A/B/C 条件监控</div></header>
+<nav>__NAV__</nav>
+<main><div class="toolbar"><input id="q" placeholder="搜索代码 / 名称 / 板块 / 日期"><span class="count" id="count"></span></div>
+<div class="panel"><div class="table-wrap"><table><thead>__HEAD__</thead><tbody id="tbody">__BODY__</tbody></table></div></div>
+<div class="pager"><button id="prev">上一页</button><span id="pageinfo"></span><button id="next">下一页</button></div></main>
+<footer>__FOOTER__</footer><script>__JS__</script></body></html>
+"""
+
+
+def esc(value) -> str:
+    return html.escape(str(value if value not in (None, "") else "—"), quote=True)
+
+
+def css_class(value) -> str:
+    try:
+        number = float(str(value).replace("%", "").replace(",", ""))
+    except ValueError:
+        return ""
+    return "up" if number > 0 else "down" if number < 0 else ""
+
+
+def stock_link(code: str, name: str) -> str:
+    code = str(code).zfill(6)
+    return (
+        f'<a class="stock-link" data-code="{esc(code)}" href="#" '
+        f'onclick="return openQuote(\'{esc(code)}\', this)">{esc(name)}</a>'
+    )
+
+
+def detail_row(row: dict, columns: int) -> str:
+    pairs = "".join(f"<div><b>{esc(k)}</b>: {esc(v)}</div>" for k, v in row.items())
+    return f'<tr class="detail-row" style="display:none"><td colspan="{columns}"><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px">{pairs}</div></td></tr>'
+
+
+def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
+    rows = read_csv(DATA_DIR / csv_name)
+    columns = DISPLAY_15 if is_15 else DISPLAY_5
+    head = "".join(f"<th>{esc(c)}</th>" for c in columns) + "<th>操作</th>"
+    body_parts: list[str] = []
+    current_slot = None
+    for row in rows:
+        if is_15:
+            slot = row.get("时刻", "")
+            if slot != current_slot:
+                current_slot = slot
+                body_parts.append(f'<tr class="slot-row"><td colspan="{len(columns)+1}">⏱ {esc(slot)}</td></tr>')
+        cells = []
+        for col in columns:
+            value = row.get(col, "—")
+            if col == "名称":
+                cells.append(f"<td>{stock_link(row.get('代码',''), value)}</td>")
+            elif col in {"当日涨幅(%)", "高于基准(%)", "涨速(%)", "MACD", "15分钟MACD", "5分钟MACD"}:
+                cells.append(f'<td class="{css_class(value)}">{esc(value)}</td>')
+            else:
+                cells.append(f"<td>{esc(value)}</td>")
+        search_text = " ".join(str(row.get(c, "")) for c in columns)
+        cells.append(f'<td><button class="detail-btn">详情</button></td>')
+        body_parts.append(f'<tr class="data-row" data-search="{esc(search_text)}">{"".join(cells)}</tr>')
+        body_parts.append(detail_row(row, len(columns) + 1))
+    nav = "".join(
+        f'<a href="{esc(href)}" class="{"on" if href == file_name else ""}">{esc(text)}</a>'
+        for href, text in NAV_ITEMS
+    )
+    footer = f'数据源：<a href="./{esc(csv_name)}">{esc(csv_name)}</a> · 固定 {len(SLOTS_18)} 刻 · 涨红跌绿'
+    js = JS_TEMPLATE.replace("__PAGE_SIZE__", str(PAGE_SIZE))
+    return (
+        TEMPLATE.replace("__TITLE__", esc(label))
+        .replace("__CSS__", CSS)
+        .replace("__NAV__", nav)
+        .replace("__HEAD__", head)
+        .replace("__BODY__", "".join(body_parts))
+        .replace("__FOOTER__", footer)
+        .replace("__JS__", js)
+    )
+
+
+def render_all() -> None:
+    WEB_DIR.mkdir(parents=True, exist_ok=True)
+    for file_name, csv_name, _, label, _, _ in PAGES:
+        content = render_table(file_name, csv_name, label, is_15="15" in label)
+        (WEB_DIR / file_name).write_text(content, encoding="utf-8")
+        if file_name == "indexA.html":
+            (WEB_DIR / "index.html").write_text(content, encoding="utf-8")
