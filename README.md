@@ -44,7 +44,7 @@ scripts/     扫描、补推、重建页面
 
 ## cron-job.org 配置（唯一外部定时源）
 
-时区必须选择 **Asia/Shanghai**。GitHub 原生 `schedule` 已全部停用。
+时区必须选择 **Asia/Shanghai**。GitHub 原生 `schedule` 已全部停用；`web/`、`data/` 或 Pages 工作流推送到 `main` 时会自动重新部署站点。
 
 两个任务都向 GitHub REST API 发 POST：
 

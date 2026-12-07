@@ -1,7 +1,13 @@
 name: 部署监控页面
 
-# 由抓取 workflow 在每次数据更新后 workflow_dispatch 触发；不保留 GitHub schedule。
+# 代码/数据推送后自动部署；抓取 workflow 也可 workflow_dispatch 触发；不保留 GitHub schedule。
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'data/**'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
