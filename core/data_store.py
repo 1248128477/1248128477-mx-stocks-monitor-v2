@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import csv
+import re
 from pathlib import Path
 
 from config.settings import DERIVED_FIELDS, MAIN_FIELDS, SLOTS_18, DATA_DIR
 
 EMPTY = "—"
+
+
+def hhmm(value) -> str:
+    text = str(value or "")
+    match = re.search(r"(\d{1,2}):(\d{2})", text)
+    return f"{int(match.group(1)):02d}:{match.group(2)}" if match else EMPTY
 
 
 def read_csv(path: Path) -> list[dict]:
@@ -19,11 +26,22 @@ def read_csv(path: Path) -> list[dict]:
 
 def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = list(rows)
+    if "记录日期" in fields:
+        time_field = "时刻" if "时刻" in fields else "首次入选时间"
+        ordered = sorted(ordered, key=lambda r: (str(r.get(time_field) or ""), str(r.get("代码") or "")))
+        ordered = sorted(ordered, key=lambda r: str(r.get("记录日期") or ""), reverse=True)
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
-        for row in rows:
-            writer.writerow({field: row.get(field, EMPTY) or EMPTY for field in fields})
+        for row in ordered:
+            output = {}
+            for field in fields:
+                value = row.get(field, EMPTY) or EMPTY
+                if field == "代码" and str(value).isdigit():
+                    value = str(value).zfill(6)
+                output[field] = value
+            writer.writerow(output)
 
 
 def _key(row: dict) -> tuple:
@@ -112,7 +130,8 @@ def migrate_old_csv(source: Path) -> None:
                 row[dst] = old[src]
         row["选股条件"] = "A"
         row["记录日期"] = str(old.get("首次入选日期", ""))[:10]
-        row["最近入选时间"] = str(old.get("首次入选时间", ""))[-5:]
+        row["首次入选时间"] = hhmm(old.get("首次入选时间"))
+        row["最近入选时间"] = row["首次入选时间"]
         row["基准价(元)"] = old.get("今开(元)", EMPTY)
         row["流通市值(亿)"] = old.get("流通市值(亿)", EMPTY)
         migrated.append(row)

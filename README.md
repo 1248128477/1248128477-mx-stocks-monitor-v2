@@ -1,17 +1,17 @@
-# A/B/C 条件监控
+# monitor
 
 基于 akshare 的免费行情源，按 5 分钟固定刻扫描 A/B/C 三套选股条件，生成 6 个统一风格的静态页面，并通过飞书推送当日新增和 15 分钟入选卡片。
 
 ## 页面
 
-| 页面 | 数据源 |
-|---|---|
-| `indexA.html`（同时部署为 `index.html`） | `csvA.csv` |
-| `indexA15.html` | `15分钟_csvA.csv` |
-| `indexB.html` | `csvB.csv` |
-| `indexB15.html` | `15分钟_csvB.csv` |
-| `indexC.html` | `csvC.csv` |
-| `indexC15.html` | `15分钟_csvC.csv` |
+| 页面                                | 数据源             |
+| --------------------------------- | --------------- |
+| `indexA.html`（同时部署为 `index.html`） | `csvA.csv`      |
+| `indexA15.html`                   | `15分钟_csvA.csv` |
+| `indexB.html`                     | `csvB.csv`      |
+| `indexB15.html`                   | `15分钟_csvB.csv` |
+| `indexC.html`                     | `csvC.csv`      |
+| `indexC15.html`                   | `15分钟_csvC.csv` |
 
 页面统一具备 CSS 变量、响应式、粘性表头、涨红跌绿、即时搜索、分页（每页 100 条）和按设备跳转东方财富。
 
@@ -49,7 +49,7 @@ scripts/     扫描、补推、重建页面
 两个任务都向 GitHub REST API 发 POST：
 
 ```text
-POST https://api.github.com/repos/1248128477/1248128477-mx-stocks-monitor-v2/actions/workflows/<workflow>/dispatches
+POST https://api.github.com/repos/1248128477/monitor/actions/workflows/<workflow>/dispatches
 Headers:
   Authorization: Bearer <PAT>
   Accept: application/vnd.github+json
@@ -59,10 +59,10 @@ Body:
   {"ref":"main"}
 ```
 
-| 任务 | workflow | cron 表达式 | 说明 |
-|---|---|---|---|
-| 5 分钟扫描 | `monitor.yml` | `*/5 9-15 * * 1-5` | 脚本用 50 刻白名单守卫，非交易刻立即退出 |
-| 15 分钟推送 | `feishu.yml` | `2,17,32,47 9-15 * * 1-5` | 刻后 2 分钟，脚本用 18 刻守卫 |
+| 任务      | workflow      | cron 表达式                  | 说明                     |
+| ------- | ------------- | ------------------------- | ---------------------- |
+| 5 分钟扫描  | `monitor.yml` | `*/5 9-15 * * 1-5`        | 脚本用 50 刻白名单守卫，非交易刻立即退出 |
+| 15 分钟推送 | `feishu.yml`  | `2,17,32,47 9-15 * * 1-5` | 刻后 2 分钟，脚本用 18 刻守卫     |
 
 `PAT` 需要仓库 Actions 写权限。推送顺序为：**当日新增卡片**（抓取后即时）→ **15 分钟卡片**（刻后 2 分钟）。两者都是 A/B/C 合并、一行一个、空分组不写；无内容都不推。
 

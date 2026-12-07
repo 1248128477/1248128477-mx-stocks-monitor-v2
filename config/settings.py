@@ -9,7 +9,7 @@ WEB_DIR = ROOT / "web"
 CACHE_DIR = ROOT / "cache"
 
 CST = timezone(timedelta(hours=8))
-SITE_URL = "https://1248128477.github.io/1248128477-mx-stocks-monitor-v2/"
+SITE_URL = "https://1248128477.github.io/monitor/"
 
 TICKS_50 = [
     *[f"09:{m:02d}" for m in range(30, 60, 5)],
@@ -39,7 +39,7 @@ MAIN_FIELDS = [
     "量比", "换手率(%)", "成交额(万)",
     "振幅(%)", "涨速(%)",
     "MACD", "15分钟MACD", "5分钟MACD",
-    "所属行业", "概念题材",
+    "所属行业",
     "市盈率TTM", "市净率", "流通市值(亿)", "总市值(亿)",
     "获利比例", "平均成本(元)", "90成本-低(元)", "90成本-高(元)",
     "70成本-低(元)", "70成本-高(元)",
@@ -48,13 +48,7 @@ MAIN_FIELDS = [
     "北向资金", "龙虎榜", "大宗交易",
 ]
 
-DERIVED_FIELDS = [
-    "记录日期", "时刻", "代码", "名称", "选股条件",
-    "现价(元)", "当日涨幅(%)", "振幅(%)", "涨速(%)",
-    "对比基准", "基准价(元)", "高于基准(%)",
-    "所属行业", "概念题材", "量比", "换手率(%)", "总市值(亿)",
-    "获利比例", "平均成本(元)", "MACD", "15分钟MACD",
-]
+DERIVED_FIELDS = ["记录日期", "时刻", *[field for field in MAIN_FIELDS if field != "记录日期"]]
 
 PAGES = [
     ("indexA.html", "csvA.csv", "15分钟_csvA.csv", "A", "A5分钟", "A15分钟"),

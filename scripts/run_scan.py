@@ -180,7 +180,7 @@ def trigger_pages() -> None:
         print("[pages] GITHUB_TOKEN missing, skip")
         return
     request = urllib.request.Request(
-        "https://api.github.com/repos/1248128477/1248128477-mx-stocks-monitor-v2/actions/workflows/pages.yml/dispatches",
+        "https://api.github.com/repos/1248128477/monitor/actions/workflows/pages.yml/dispatches",
         data=b'{"ref":"main"}',
         headers={
             "Authorization": f"Bearer {token}",

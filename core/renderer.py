@@ -6,20 +6,17 @@ import html
 import json
 from pathlib import Path
 
-from config.settings import DATA_DIR, NAV_ITEMS, PAGES, PAGE_SIZE, SLOTS_18, WEB_DIR
+from config.settings import DATA_DIR, NAV_ITEMS, PAGES, PAGE_SIZE, WEB_DIR
 from core.data_store import read_csv
 
 DISPLAY_5 = [
-    "代码", "名称", "选股条件", "记录日期", "入选次数", "首次入选时间", "最近入选时间",
+    "代码", "名称", "记录日期", "入选次数", "首次入选时间", "最近入选时间",
     "现价(元)", "当日涨幅(%)", "基准价(元)", "高于基准(%)", "主力净流入(万)",
     "量比", "换手率(%)", "成交额(万)", "振幅(%)", "MACD", "15分钟MACD",
     "获利比例", "平均成本(元)", "90成本-低(元)", "90成本-高(元)",
-    "北向资金", "龙虎榜", "大宗交易", "所属行业", "概念题材",
+    "北向资金", "龙虎榜", "大宗交易", "所属行业",
 ]
-DISPLAY_15 = [
-    "时刻", "代码", "名称", "选股条件", "现价(元)", "当日涨幅(%)", "振幅(%)",
-    "涨速(%)", "基准价(元)", "高于基准(%)", "所属行业", "概念题材",
-]
+DISPLAY_15 = ["时刻", *DISPLAY_5]
 
 CSS = """
 :root{--bg:#f1f5f9;--panel:#fff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--brand:#0f172a;--accent:#2563eb;--up:#d9001b;--down:#00a05a;--radius:12px;--shadow:0 6px 18px rgba(15,23,42,.08)}
@@ -81,7 +78,14 @@ function apply(){
   const slice = matched.slice((page-1)*PAGE_SIZE, page*PAGE_SIZE);
   const visible = new Set();
   slice.forEach(r => { visible.add(r); helpers(r).forEach(x => visible.add(x)); });
-  allRows.forEach(r => r.style.display = visible.has(r) ? '' : 'none');
+  allRows.forEach(r => {
+    if (!visible.has(r)) { r.style.display = 'none'; return; }
+    if (r.classList.contains('detail-row')) {
+      r.style.display = r.dataset.open === '1' ? '' : 'none';
+    } else {
+      r.style.display = '';
+    }
+  });
   count.textContent = matched.length + ' 条记录';
   info.textContent = page + ' / ' + pages;
   prev.disabled = page <= 1;
@@ -93,7 +97,10 @@ next.addEventListener('click', () => { page++; apply(); });
 document.querySelectorAll('.detail-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     const row = btn.closest('tr').nextElementSibling;
-    if (row && row.classList.contains('detail-row')) row.style.display = row.style.display === 'none' ? '' : 'none';
+    if (row && row.classList.contains('detail-row')) {
+      row.dataset.open = row.dataset.open === '1' ? '0' : '1';
+      row.style.display = row.dataset.open === '1' ? '' : 'none';
+    }
   });
 });
 function openQuote(code, link){
@@ -142,11 +149,17 @@ def stock_link(code: str, name: str) -> str:
 
 def detail_row(row: dict, columns: int) -> str:
     pairs = "".join(f"<div><b>{esc(k)}</b>: {esc(v)}</div>" for k, v in row.items())
-    return f'<tr class="detail-row" style="display:none"><td colspan="{columns}"><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px">{pairs}</div></td></tr>'
+    return f'<tr class="detail-row" data-open="0" style="display:none"><td colspan="{columns}"><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px">{pairs}</div></td></tr>'
+
+
+def sort_rows(rows: list[dict], is_15: bool) -> list[dict]:
+    time_field = "时刻" if is_15 else "首次入选时间"
+    ordered = sorted(rows, key=lambda r: (str(r.get(time_field) or ""), str(r.get("代码") or "")))
+    return sorted(ordered, key=lambda r: str(r.get("记录日期") or ""), reverse=True)
 
 
 def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
-    rows = read_csv(DATA_DIR / csv_name)
+    rows = sort_rows(read_csv(DATA_DIR / csv_name), is_15)
     columns = DISPLAY_15 if is_15 else DISPLAY_5
     head = "".join(f"<th>{esc(c)}</th>" for c in columns) + "<th>操作</th>"
     body_parts: list[str] = []
@@ -174,7 +187,7 @@ def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
         f'<a href="{esc(href)}" class="{"on" if href == file_name else ""}">{esc(text)}</a>'
         for href, text in NAV_ITEMS
     )
-    footer = f'数据源：<a href="./{esc(csv_name)}">{esc(csv_name)}</a> · 固定 {len(SLOTS_18)} 刻 · 涨红跌绿'
+    footer = f'数据源：<a href="./{esc(csv_name)}">{esc(csv_name)}</a>'
     js = JS_TEMPLATE.replace("__PAGE_SIZE__", str(PAGE_SIZE))
     return (
         TEMPLATE.replace("__TITLE__", esc(label))
