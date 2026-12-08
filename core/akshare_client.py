@@ -367,6 +367,28 @@ def normalize_spot(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+# 腾讯 stock_zh_a_hist_tx 返回英文列名(date/open/close/...)，东财/新浪返回中文列名。
+# 下游 enrich/limit_up_count 硬编码中文"日期/收盘"，若不统一，腾讯路径会在
+# sort_values("日期") 处抛 KeyError:'日期'，导致每只票 enrich 失败、整刻 0 命中。
+_DAILY_COL_MAP = {
+    "date": "日期", "open": "开盘", "high": "最高", "low": "最低",
+    "close": "收盘", "volume": "成交量", "amount": "成交额",
+    "turnover": "换手率",
+}
+
+
+def _normalize_daily_columns(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    """把任意来源的日线统一为中文列名，保证含"日期""收盘"，供下游按名取列。"""
+    if df is None or df.empty:
+        return df
+    out = df.rename(columns=_DAILY_COL_MAP).copy()
+    if "日期" not in out.columns:
+        return None
+    out["日期"] = pd.to_datetime(out["日期"], errors="coerce").dt.strftime("%Y%m%d")
+    out = out.dropna(subset=["日期"])
+    return out if not out.empty else None
+
+
 @retry_on_rate_limit()
 def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | None:
     key = f"daily_{code}_{start_date}_{end_date}"
@@ -376,6 +398,7 @@ def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | Non
     if HIST_DAILY_EM is not None:
         try:
             df = HIST_DAILY_EM(symbol=code, period="daily", start_date=start_date, end_date=end_date, adjust="qfq")
+            df = _normalize_daily_columns(df)
             if df is not None and not df.empty:
                 write_cache(key, df)
                 return df
@@ -384,6 +407,7 @@ def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | Non
     if HIST_DAILY_TX is not None:
         try:
             df = HIST_DAILY_TX(symbol=f"{market_of(code)}{code}", start_date=start_date, end_date=end_date, adjust="qfq")
+            df = _normalize_daily_columns(df)
             if df is not None and not df.empty:
                 write_cache(key, df)
                 return df
