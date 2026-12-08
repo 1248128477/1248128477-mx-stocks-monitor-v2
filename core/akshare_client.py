@@ -153,6 +153,106 @@ def _daily_sina_direct(code: str, start_date: str, end_date: str) -> pd.DataFram
         return None
 
 
+def _spot_sina_full() -> pd.DataFrame | None:
+    """新浪全量快照直连（稳定源）。字段比 akshare 的 spot_sina 封装全：
+    现价/涨幅/换手/总市值/流通市值/今开/昨收/最高/最低/市盈率/市净率都有，
+    唯独缺量比——由 _patch_ratio_tencent() 对候选批量补齐。"""
+    rows: list[dict] = []
+    url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           "Market_Center.getHQNodeData")
+    headers = {"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"}
+    for page in range(1, 80):
+        got = None
+        for attempt in range(3):
+            try:
+                resp = requests.get(
+                    url,
+                    params={"page": page, "num": 80, "sort": "changepercent",
+                            "asc": 0, "node": "hs_a"},
+                    headers=headers, timeout=20,
+                )
+                got = resp.json()
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 2:
+                    print(f"[akshare] sina full page {page} failed: {type(exc).__name__}")
+                time.sleep(1)
+        if not got:
+            break
+        rows.extend(got)
+        if len(got) < 80:
+            break
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    rename = {
+        "code": "代码", "name": "名称", "trade": "最新价",
+        "changepercent": "涨跌幅", "open": "今开", "settlement": "昨收",
+        "high": "最高", "low": "最低", "volume": "成交量",
+        "amount": "成交额", "per": "市盈率-动态", "pb": "市净率",
+        "mktcap": "总市值", "nmc": "流通市值", "turnoverratio": "换手率",
+    }
+    df = df.rename(columns=rename)
+    # 新浪市值单位是万元；转成元，与 akshare spot_em/东财直连口径一致（下游 /1e8 得亿）。
+    for col in ("总市值", "流通市值"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce") * 1e4
+    for col in ("最新价", "涨跌幅", "换手率", "今开", "昨收", "最高", "最低",
+                "成交额", "市盈率-动态", "市净率"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    # 振幅 = (最高-最低)/昨收*100，新浪不直接给。
+    if all(c in df.columns for c in ("最高", "最低", "昨收")):
+        df["振幅"] = ((df["最高"] - df["最低"]) / df["昨收"] * 100).round(4)
+    df["代码"] = df["代码"].astype(str).str.zfill(6)
+    print(f"[akshare] sina full spot ok: {len(df)} rows")
+    return df
+
+
+def _patch_ratio_tencent(df: pd.DataFrame) -> pd.DataFrame:
+    """用腾讯批量快照给全量数据补量比（新浪源唯一缺的字段）。腾讯 qt.gtimg.cn
+    按 `q=sz002959,sh600000,...` 批量返回，字段 [49] 是量比。只对涨幅 1-6
+    的候选补，减少请求量；其它票量比留空不影响 prefilter（它们本就会被过滤）。"""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    out["量比"] = pd.NA
+    try:
+        pct = pd.to_numeric(out.get("涨跌幅"), errors="coerce")
+        candidates = out[(pct >= 0.9) & (pct <= 6.5)].copy()
+    except Exception:  # noqa: BLE001
+        candidates = out.copy()
+    if candidates.empty:
+        return out
+    ratio_map: dict[str, float] = {}
+    syms = [f"{market_of(c)}{c}" for c in candidates["代码"].tolist()]
+    batch = 80
+    for i in range(0, len(syms), batch):
+        chunk = syms[i:i + batch]
+        try:
+            resp = requests.get(
+                "https://qt.gtimg.cn/q=" + ",".join(chunk),
+                headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
+            )
+            text = resp.content.decode("gbk", errors="replace")
+            for line in text.split(";"):
+                if "=" not in line or '"' not in line:
+                    continue
+                parts = line.split('"')[1].split("~")
+                if len(parts) > 49:
+                    code = parts[2]
+                    try:
+                        ratio_map[code] = float(parts[49])
+                    except (ValueError, TypeError):
+                        pass
+        except Exception as exc:  # noqa: BLE001
+            print(f"[akshare] tencent ratio batch {i // batch} failed: {type(exc).__name__}")
+    if ratio_map:
+        out["量比"] = out["代码"].map(ratio_map)
+        print(f"[akshare] tencent ratio patched: {len(ratio_map)} stocks")
+    return out
+
+
 def _is_rate_limit(exc: Exception) -> bool:
     text = f"{type(exc).__name__} {exc}"
     # 新浪源网络抖动常表现为 Connection/Disconnected/Timeout，也应触发退避重试。
@@ -213,6 +313,28 @@ def fetch_spot() -> pd.DataFrame:
     cached = read_cache("spot_em", 600)
     if cached is not None:
         return cached.copy()
+
+    # 主源：新浪全量快照（稳定，字段全；量比由腾讯对候选批量补齐）。
+    # 东财 push2 在实网/Actions 频繁 502，不能再作为唯一来源——之前 akshare
+    # spot_em(502) → 东财直连(502) → 新浪封装(缺字段) → _degraded → 整刻跳过，
+    # 造成"Actions 天天 success 却零产出"。
+    df = _spot_sina_full()
+    if df is not None and not df.empty:
+        df = _patch_ratio_tencent(df)
+        # 量比全缺失说明腾讯也挂了，此时 prefilter 会清空候选，明确跳过本刻。
+        if "量比" in df.columns and df["量比"].notna().sum() == 0:
+            print("[akshare] tencent ratio unavailable, mark degraded")
+            df = df.assign(_degraded=True)
+        write_cache("spot_em", df)
+        return df
+
+    # 兜底 1：东财可用子域直连（全字段，含量比）。
+    df = _spot_em_direct()
+    if df is not None and not df.empty:
+        write_cache("spot_em", df)
+        return df
+
+    # 兜底 2：akshare 封装（其底层 push2 主域，偶尔可用）。
     if SPOT_EM is not None:
         try:
             df = SPOT_EM()
@@ -221,22 +343,14 @@ def fetch_spot() -> pd.DataFrame:
                 return df
         except Exception as exc:  # noqa: BLE001
             print(f"[akshare] spot_em unavailable: {type(exc).__name__}")
-    # akshare spot_em 写死的 push2 主域常被限流(502)，改走可用子域直连，拿全字段
-    # 快照（含量比/换手/市值），避免退化到缺字段的新浪源导致整刻被 prefilter 清空。
-    df = _spot_em_direct()
-    if df is not None and not df.empty:
-        write_cache("spot_em", df)
-        return df
+
+    # 最后兜底：新浪封装（缺量比/换手/市值）——打标记让上层跳过，避免误判无信号。
     if SPOT_SINA is not None:
         print("[akshare] fallback to Sina spot (missing ratio/turnover/market-cap fields)")
         df = SPOT_SINA()
         if df is not None and not df.empty:
             codes = df["代码"].astype(str).str.extract(r"(\d{6})")[0]
-            df = df.assign(代码=codes)
-            # 新浪源没有量比/换手率/市值/振幅。若直接放行，run_scan 的 prefilter 会因为
-            # 这些字段全为空而把候选全部过滤掉，表面"无信号"实为"数据缺失"。这里显式
-            # 打上标记，让上层识别并跳过本刻，避免把数据故障误判成选股结果。
-            df = df.assign(_degraded=True)
+            df = df.assign(代码=codes, _degraded=True)
             return df
     raise RuntimeError("no usable spot source")
 
