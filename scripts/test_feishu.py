@@ -32,6 +32,7 @@ def main() -> None:
         f"测试卡片 · 收到即表示飞书通道正常 · {now:%Y-%m-%d %H:%M:%S}",
         SITE_URL,
         "green",
+        plain=True,  # 与 5 分钟真实卡片一致：名称~涨幅
     )
     print("[feishu-test] payload ready, posting...")
     ok = send_card(card)
