@@ -9,6 +9,11 @@ on:
         description: '手动补推：北京时间 2026-12-08 10:32，留空用当前时间'
         required: false
         default: ''
+      test_push:
+        description: '测试15分钟卡片：只发一张无标题测试卡，不受时间窗口限制'
+        required: false
+        default: 'false'
+        type: boolean
 
 permissions:
   contents: read
@@ -30,7 +35,16 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -q
 
+      # test_push=true 时只发一张测试卡片（无标题），绕过 18 刻时间窗口，便于验证通道。
+      - name: Test 15-minute card
+        if: ${{ github.event.inputs.test_push == 'true' }}
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: python scripts/test_15min_feishu.py
+
       - name: Push 15-minute card
+        if: ${{ github.event.inputs.test_push != 'true' }}
         env:
           PUSH_NOW: ${{ github.event.inputs.now || '' }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
