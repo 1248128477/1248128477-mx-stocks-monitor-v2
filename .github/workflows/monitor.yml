@@ -13,6 +13,11 @@ on:
         required: false
         default: 'false'
         type: boolean
+      test_push:
+        description: '测试飞书通道：只发一张测试卡片，不做扫描'
+        required: false
+        default: 'false'
+        type: boolean
 
 permissions:
   contents: write
@@ -47,7 +52,16 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      # test_push=true 时只发一张测试卡片，用来验证飞书通道是否配置正确。
+      - name: Test Feishu push
+        if: ${{ github.event.inputs.test_push == 'true' }}
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: python scripts/test_feishu.py
+
       - name: Run scan
+        if: ${{ github.event.inputs.test_push != 'true' }}
         env:
           SCAN_NOW: ${{ github.event.inputs.now || '' }}
           FORCE: ${{ github.event.inputs.force == 'true' && '1' || '' }}
