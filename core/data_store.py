@@ -44,12 +44,17 @@ def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
             writer.writerow(output)
 
 
-def _key(row: dict) -> tuple:
+def row_key(row: dict) -> tuple:
+    """唯一键：代码 + 条件 + 首次入选日期。供扫描脚本判定当日新增去重。"""
     return (
         str(row.get("代码", "")).zfill(6),
         str(row.get("选股条件", "")),
         str(row.get("首次入选日期", "")),
     )
+
+
+# 兼容旧名称
+_key = row_key
 
 
 def merge_rows(existing: list[dict], new_rows: list[dict]) -> list[dict]:

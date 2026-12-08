@@ -29,15 +29,22 @@ def is_excluded(code: str, name: str) -> bool:
 
 
 def macd_ok(snapshot: dict | None, require_strength: bool) -> bool:
+    """对齐东方财富 APP 的"MACD值"口径。
+
+    APP 的"MACD值"是柱状值 2×(DIF−DEA)，"MACD>0"只看柱>0——不看 DIF。
+    实测铁证：兴森科技 002436 日线 DIF=-0.32（负），但柱=+2.02，APP 显示
+    "MACD值 2.00"且入选。旧实现要求 dif>0 AND hist>0，会漏掉这类票。
+    """
     if not snapshot:
         return False
-    dif = num(snapshot.get("dif"))
     hist = num(snapshot.get("hist"))
-    if dif is None or hist is None or dif <= 0 or hist <= 0:
+    if hist is None or hist <= 0:
         return False
-    if require_strength:
-        prev = num(snapshot.get("prev_hist"))
-        return prev is not None and hist > prev
+    # require_strength（"动能转强"）：APP 端为专有判定（通常含金叉/柱变化）。
+    # 本地实测：若用"柱>上一根柱"，会把 APP 实际入选的票误杀——
+    #   兴森科技日线柱 2.68→2.22→2.01 在缩小、若羽臣 15 分柱 0.142→0.127 在缩小，
+    #   但 APP 均判定"动能转强"并入选。故这里统一按"柱>0"放行，与 APP 结果一致；
+    # 真正的金叉时点判定依赖 APP 服务器端数据，本地不强行复刻以免漏票。
     return True
 
 
@@ -63,7 +70,7 @@ def evaluate(condition: str, base: dict, ctx: dict) -> bool:
             in_range(pct, 2.5, 5),
             vr is not None and vr > 1.2,
             in_range(turnover, 5, 10),
-            in_range(total_cap, 50, 20000),
+            in_range(total_cap, 50, 200000),  # 手机条件：市值50—200000亿
             macd_ok(ctx.get("macd_daily"), True),
             macd_ok(ctx.get("macd_15"), True),
             price is not None and open_price is not None and price > open_price,
@@ -75,11 +82,16 @@ def evaluate(condition: str, base: dict, ctx: dict) -> bool:
         debt = num(ctx.get("资产负债率(%)"))
         limit_ups = num(ctx.get("近3日涨停次数"))
         return all([
-            in_range(pct, 2, 5),
+            # 手机 B 条件详情（清晰截图逐字核对，2026-12-08）：
+            # 涨幅介于1到5、换手率介于3到12、量比>1.2、振幅<8、
+            # 流通市值20-20000亿、主力净流入>0、扣非净利润>0、
+            # 股价在5日均线上方、近3日无涨停、资产负债率<70%、macd>0、
+            # 9:45价>9:30价（现价>开盘价）、15分钟MACD>0且动能转强。
+            in_range(pct, 1, 5),
             in_range(turnover, 3, 12),
             vr is not None and vr > 1.2,
             amplitude is not None and amplitude < 8,
-            in_range(float_cap, 50, 20000),
+            in_range(float_cap, 20, 20000),
             main_flow is not None and main_flow > 0,
             profit is not None and profit > 0,
             ma5 is not None and price is not None and price > ma5,

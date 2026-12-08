@@ -11,7 +11,7 @@ from pathlib import Path
 import akshare as ak
 import pandas as pd
 
-from config.settings import CACHE_DIR, CST
+from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL
 
 
 def _first_callable(*names):
@@ -26,7 +26,11 @@ SPOT_EM = _first_callable("stock_zh_a_spot_em")
 SPOT_SINA = _first_callable("stock_zh_a_spot_sina", "stock_zh_a_spot")
 HIST_DAILY_EM = _first_callable("stock_zh_a_hist_em", "stock_zh_a_hist")
 HIST_DAILY_TX = _first_callable("stock_zh_a_hist_tx")
-HIST_MIN_EM = _first_callable("stock_zh_a_hist_min_em")
+# 分钟线统一走新浪：东财 push2（stock_zh_a_hist_min_em）在实网与沙箱均被限流，
+# 且单日 15 分钟线只有 16 根、不够 macd() 的 30 根门槛。新浪 stock_zh_a_minute
+# 一次返回数百根跨日分钟线，天然够算 5/15 分钟 MACD；最后一根为当前进行中的
+# K 线，收盘价随行情实时变动，正好满足"50 刻动态刷新"的语义。
+HIST_MIN_SINA = _first_callable("stock_zh_a_minute")
 CYQ = _first_callable("stock_cyq_em")
 FUND_FLOW = _first_callable("stock_fund_flow_individual_hist_em", "stock_individual_fund_flow")
 FIN_ABSTRACT = _first_callable("stock_financial_abstract")
@@ -41,7 +45,10 @@ def market_of(code: str) -> str:
 
 def _is_rate_limit(exc: Exception) -> bool:
     text = f"{type(exc).__name__} {exc}"
-    return "RateLimit" in text or "限流" in text or "断开" in text
+    # 新浪源网络抖动常表现为 Connection/Disconnected/Timeout，也应触发退避重试。
+    return any(k in text for k in (
+        "RateLimit", "限流", "断开", "Disconnected", "Connection", "Timeout", "timeout",
+    ))
 
 
 def retry_on_rate_limit(attempts: int = 3, delays=(5, 15, 30)):
@@ -110,6 +117,10 @@ def fetch_spot() -> pd.DataFrame:
         if df is not None and not df.empty:
             codes = df["代码"].astype(str).str.extract(r"(\d{6})")[0]
             df = df.assign(代码=codes)
+            # 新浪源没有量比/换手率/市值/振幅。若直接放行，run_scan 的 prefilter 会因为
+            # 这些字段全为空而把候选全部过滤掉，表面"无信号"实为"数据缺失"。这里显式
+            # 打上标记，让上层识别并跳过本刻，避免把数据故障误判成选股结果。
+            df = df.assign(_degraded=True)
             return df
     raise RuntimeError("no usable spot source")
 
@@ -151,21 +162,63 @@ def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | Non
     return None
 
 
+# 新浪分钟线返回英文小写列名；映射成 run_scan.enrich 能识别的中文列名。
+_SINA_MIN_COLS = {
+    "day": "时间",
+    "open": "开盘",
+    "high": "最高",
+    "low": "最低",
+    "close": "收盘",
+    "volume": "成交量",
+    "amount": "成交额",
+}
+
+
+def _normalize_min_sina(df: pd.DataFrame, end: str) -> pd.DataFrame | None:
+    """把新浪分钟线规整为下游统一口径：中文列名 + 补涨跌幅 + 按当前刻截断。"""
+    out = df.rename(
+        columns={k: v for k, v in _SINA_MIN_COLS.items() if k in df.columns}
+    ).copy()
+    if "收盘" not in out.columns:
+        return None
+    # 新浪不返回涨跌幅列；用相邻收盘价变化率补上，供 5/15 分钟涨跌幅字段使用。
+    close = pd.to_numeric(out["收盘"], errors="coerce")
+    out["涨跌幅"] = (close.pct_change() * 100).round(4)
+    # 只保留到当前刻为止的数据，避免 DRY_RUN 回放历史时刻时用到未来 K 线。
+    if "时间" in out.columns:
+        times = pd.to_datetime(out["时间"], errors="coerce")
+        try:
+            out = out[times <= pd.to_datetime(end)].copy()
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 @retry_on_rate_limit()
 def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | None:
-    key = f"min_{period}_{code}_{start}"
-    cached = read_cache(key, 900)
+    """用新浪分钟线取代东财 push2。
+
+    start 参数仅为兼容旧调用签名而保留——新浪 stock_zh_a_minute 返回最近数百根
+    分钟线（跨多日），无需指定起始日；用 end 截断到当前刻即可。
+    """
+    # key 必须包含 end（当前刻），否则 50 刻之间会复用同一份缓存，拿到的始终是
+    # 第一刻的陈旧快照，导致每刻的 5/15 分钟 MACD 与收盘价完全相同。
+    key = f"min_sina_{period}_{code}_{end}"
+    cached = read_cache(key, MIN_CACHE_TTL)
     if cached is not None:
         return cached.copy()
-    if HIST_MIN_EM is None:
+    if HIST_MIN_SINA is None:
         return None
     try:
-        df = HIST_MIN_EM(symbol=code, period=period, start_date=start, end_date=end, adjust="")
-        if df is not None and not df.empty:
-            write_cache(key, df)
-            return df
-    except Exception:  # noqa: BLE001
-        pass
+        df = HIST_MIN_SINA(symbol=f"{market_of(code)}{code}", period=period, adjust="")
+        if df is None or df.empty:
+            return None
+        out = _normalize_min_sina(df, end)
+        if out is not None and not out.empty:
+            write_cache(key, out)
+            return out
+    except Exception as exc:  # noqa: BLE001
+        print(f"[akshare] sina min failed {code}/{period}: {type(exc).__name__}")
     return None
 
 
