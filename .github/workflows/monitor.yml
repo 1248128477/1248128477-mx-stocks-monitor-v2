@@ -21,21 +21,19 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
+  actions: write
 
 concurrency:
   group: monitor
-  # 上一轮没跑完时取消排队中的旧 run，避免堆积（截图里一堆 13-16s 就取消的
-  # run 就是堆积表现）。妙想模式单轮很快，正常不会触发取消。
+  # 上一轮没跑完时取消排队中的旧 run，避免堆积。妙想模式单轮很快，正常不会触发取消。
   cancel-in-progress: true
 
 jobs:
+  # 扫描 job：抓数据、写 CSV、渲染页面、git push、发飞书，最后上传页面 artifact。
+  # 不再在扫描 job 内部署 Pages——upload/deploy 同 job 时 artifact 传递不稳定
+  # （本次 #87 报错 No artifacts named "github-pages" were found）。
   scan:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,8 +42,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          # 缓存 pip：akshare 依赖超重（pandas/numpy/lxml...），冷启动装一次要几十秒，
-          # 缓存后命中只需几秒。这是原来 23 分钟的隐藏大头之一。
+          # 缓存 pip：akshare 依赖超重，冷启动装一次要几十秒，命中只需几秒。
           cache: 'pip'
           cache-dependency-path: requirements.txt
 
@@ -77,11 +74,9 @@ jobs:
           EM_API_KEY: ${{ secrets.EM_API_KEY }}
         run: python scripts/run_scan.py
 
-      # 关键修复：GITHUB_TOKEN 的 push 不会触发其他 workflow（GitHub 防循环机制），
-      # 原来依赖 data/** push 触发 pages.yml 的部署永远不会发生——CSV 有数据但
-      # 页面停在最初空页。改为在扫描后直接用本地刚生成的最新文件部署 GitHub Pages。
+      # 用本地刚生成的最新文件准备站点，再上传为 artifact 给 deploy job 消费。
       - name: Prepare site
-        if: ${{ github.event.inputs.test_push != 'true' }}
+        if: ${{ success() && github.event.inputs.test_push != 'true' }}
         run: |
           mkdir -p _site
           cp web/*.html _site/
@@ -89,12 +84,24 @@ jobs:
           cp web/indexA.html _site/index.html
 
       - name: Upload pages artifact
-        if: ${{ github.event.inputs.test_push != 'true' }}
+        if: ${{ success() && github.event.inputs.test_push != 'true' }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
+  # 部署 job：独立 job 消费 scan job 上传的 artifact（GitHub Pages 官方推荐结构），
+  # 避免 upload/deploy 同 job 时 deploy-pages 找不到 artifact。
+  deploy:
+    needs: scan
+    if: ${{ github.event.inputs.test_push != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        if: ${{ github.event.inputs.test_push != 'true' }}
         uses: actions/deploy-pages@v4
