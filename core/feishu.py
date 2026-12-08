@@ -65,7 +65,18 @@ def format_line(row: dict) -> str:
     return f"{name} ~ {code} ~ {pct}"
 
 
-def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, template: str = "blue", with_header: bool = True) -> dict | None:
+def format_line_plain(row: dict) -> str:
+    """5 分钟卡片行：名称~涨幅（用户要求，一行一个，不带代码）。"""
+    name = str(row.get("名称") or "—")
+    pct = str(row.get("当日涨幅(%)") or "—").replace("%", "")
+    try:
+        pct = f"{float(pct):+.2f}%"
+    except ValueError:
+        pct = f"{pct}%"
+    return f"{name}~{pct}"
+
+
+def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, template: str = "blue", with_header: bool = True, plain: bool = False) -> dict | None:
     if not rows:
         return None
     grouped: dict[str, list[dict]] = {"A": [], "B": [], "C": []}
@@ -73,6 +84,7 @@ def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, tem
         cond = str(row.get("选股条件", "")).replace("15", "")[:1]
         if cond in grouped:
             grouped[cond].append(row)
+    line_fn = format_line_plain if plain else format_line
     chunks: list[str] = []
     for cond in ("A", "B", "C"):
         group = grouped[cond]
@@ -80,7 +92,7 @@ def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, tem
             continue
         chunks.append(cond)
         for row in group[:MAX_ITEMS_PER_CARD]:
-            chunks.append(format_line(row))
+            chunks.append(line_fn(row))
         if len(group) > MAX_ITEMS_PER_CARD:
             chunks.append(f"…另有 {len(group) - MAX_ITEMS_PER_CARD} 只")
         chunks.append("")
@@ -117,6 +129,7 @@ def send_daily_card(rows: list[dict], date_text: str, time_text: str) -> bool:
         "数据源：5 分钟主表 · 有内容才推送",
         SITE_URL,
         "red",
+        plain=True,  # 5 分钟卡片内容：名称~涨幅，一行一个
     )
     return send_card(card) if card else False
 
