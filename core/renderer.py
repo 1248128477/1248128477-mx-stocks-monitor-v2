@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import html
 import json
+from datetime import datetime
 from pathlib import Path
 
-from config.settings import DATA_DIR, NAV_ITEMS, PAGES, PAGE_SIZE, WEB_DIR
+from config.settings import (
+    COMMON_EXCLUDE, CONDITIONS_TEXT, CST, DATA_DIR, NAV_ITEMS, PAGES,
+    PAGE_REFRESH_SECONDS, PAGE_SIZE, TICKS_50, WEB_DIR,
+)
 from core.data_store import read_csv
 
 DISPLAY_5 = [
@@ -48,9 +52,17 @@ button.detail-btn{border:1px solid var(--line);background:#fff;border-radius:6px
 .pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:16px}
 .pager button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 14px;cursor:pointer}
 .pager button:disabled{opacity:.45;cursor:not-allowed}
-footer{border-top:1px solid var(--line);padding:18px 24px;color:var(--muted);text-align:center;background:#fff}
+footer{border-top:1px solid var(--line);padding:18px 24px;color:var(--muted);background:#fff}
 footer a{color:var(--accent);text-decoration:none;margin:0 8px}
-@media(max-width:768px){main{padding:12px 8px 30px}header.brand{padding:12px}nav{padding:6px}table{font-size:12px}}
+.foot-status{display:flex;gap:24px;flex-wrap:wrap;justify-content:center;margin-bottom:12px;font-size:13px}
+.foot-status .beat{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--up);margin-right:6px;animation:pulse 1.6s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+.foot-status b{color:var(--ink);font-variant-numeric:tabular-nums}
+.foot-conds{max-width:960px;margin:0 auto;text-align:left;border-top:1px dashed var(--line);padding-top:12px}
+.foot-conds h4{margin:8px 0 4px;font-size:13px;color:var(--ink)}
+.foot-conds p{margin:0 0 6px;font-size:12px;line-height:1.7;color:var(--muted)}
+.foot-conds .common{margin-top:10px;padding-top:8px;border-top:1px solid #f1f5f9;color:#94a3b8}
+@media(max-width:768px){main{padding:12px 8px 30px}header.brand{padding:12px}nav{padding:6px}table{font-size:12px}footer{padding:14px 10px}.foot-conds h4{font-size:12px}}
 """
 
 JS_TEMPLATE = """
@@ -113,6 +125,22 @@ function openQuote(code, link){
   return true;
 }
 apply();
+
+// 页面活跃时钟：让访问者直观看到页面定时器在运行（每秒跳动一次）。
+function pad(n){ return String(n).padStart(2,'0'); }
+function fmt(dt){ return dt.getFullYear()+'-'+pad(dt.getMonth()+1)+'-'+pad(dt.getDate())+' '+pad(dt.getHours())+':'+pad(dt.getMinutes())+':'+pad(dt.getSeconds()); }
+const clockEl = document.getElementById('clock');
+const countdownEl = document.getElementById('countdown');
+let remain = __REFRESH_SEC__;
+function heartbeat(){
+  clockEl.textContent = fmt(new Date());
+  remain = remain <= 1 ? __REFRESH_SEC__ : remain - 1;
+  const m = Math.floor(remain / 60), s = remain % 60;
+  countdownEl.textContent = pad(m) + ':' + pad(s) + ' 后自动刷新';
+}
+heartbeat();
+setInterval(heartbeat, 1000);
+setTimeout(() => location.reload(), __REFRESH_SEC__ * 1000);
 """
 
 TEMPLATE = """<!doctype html>
@@ -158,8 +186,51 @@ def sort_rows(rows: list[dict], is_15: bool) -> list[dict]:
     return sorted(ordered, key=lambda r: str(r.get("记录日期") or ""), reverse=True)
 
 
+def last_data_time(rows: list[dict], is_15: bool) -> str:
+    """从 CSV 数据里取最新的时间戳，作为"数据最后更新"的直观证据。"""
+    best = ""
+    time_key = "时刻" if is_15 else "最近入选时间"
+    for row in rows:
+        day = str(row.get("记录日期") or "")
+        tm = str(row.get(time_key) or "")
+        value = f"{day} {tm}".strip()
+        if value > best:
+            best = value
+    return best or "—（暂无数据）"
+
+
+def build_footer(csv_name: str, label: str, rows: list[dict], is_15: bool) -> str:
+    condition = label[0] if label else "A"
+    generated = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
+    last_update = last_data_time(rows, is_15)
+    cond_blocks = []
+    for key in ("A", "B", "C"):
+        current = "　◀ 当前页" if key == condition else ""
+        cond_blocks.append(
+            f'<h4>条件 {key}{current}</h4><p>{esc(CONDITIONS_TEXT.get(key, ""))}</p>'
+        )
+    conds = (
+        '<div class="foot-conds"><h4>📋 选股条件说明</h4>'
+        + "".join(cond_blocks)
+        + f'<p class="common">{esc(COMMON_EXCLUDE)}</p>'
+        + f'<p class="common">扫描节奏：交易日 09:30–15:00 共 {len(TICKS_50)} 刻，每 5 分钟一刻。</p>'
+        + "</div>"
+    )
+    status = (
+        '<div class="foot-status">'
+        f'<span><span class="beat"></span>页面时钟 <b id="clock">--:--:--</b></span>'
+        f'<span><b id="countdown">--:-- 后自动刷新</b></span>'
+        f'<span>数据最后更新 <b>{esc(last_update)}</b></span>'
+        f'<span>页面生成于 <b>{esc(generated)}</b></span>'
+        "</div>"
+    )
+    source = f'<div style="margin-top:10px">数据源：<a href="./{esc(csv_name)}">{esc(csv_name)}</a></div>'
+    return status + conds + source
+
+
 def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
-    rows = sort_rows(read_csv(DATA_DIR / csv_name), is_15)
+    raw_rows = read_csv(DATA_DIR / csv_name)
+    rows = sort_rows(raw_rows, is_15)
     columns = DISPLAY_15 if is_15 else DISPLAY_5
     head = "".join(f"<th>{esc(c)}</th>" for c in columns) + "<th>操作</th>"
     body_parts: list[str] = []
@@ -187,8 +258,11 @@ def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
         f'<a href="{esc(href)}" class="{"on" if href == file_name else ""}">{esc(text)}</a>'
         for href, text in NAV_ITEMS
     )
-    footer = f'数据源：<a href="./{esc(csv_name)}">{esc(csv_name)}</a>'
-    js = JS_TEMPLATE.replace("__PAGE_SIZE__", str(PAGE_SIZE))
+    footer = build_footer(csv_name, label, raw_rows, is_15)
+    js = (
+        JS_TEMPLATE.replace("__PAGE_SIZE__", str(PAGE_SIZE))
+        .replace("__REFRESH_SEC__", str(PAGE_REFRESH_SECONDS))
+    )
     return (
         TEMPLATE.replace("__TITLE__", esc(label))
         .replace("__CSS__", CSS)
