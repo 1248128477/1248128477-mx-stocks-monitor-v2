@@ -430,12 +430,52 @@ def _normalize_min_sina(df: pd.DataFrame, end: str) -> pd.DataFrame | None:
     return out
 
 
+def _min_sina_direct(code: str, period: str) -> pd.DataFrame | None:
+    """新浪分钟线直连（不再依赖 akshare 的 stock_zh_a_minute）。
+
+    akshare 1.20.x 已移除 stock_zh_a_minute，旧代码里 HIST_MIN_SINA=None 会让
+    fetch_min 静默返回 None → 15 分钟 MACD 恒空 → A/B/C 全部落空 → CSV 永远零命中。
+    这里直接用与日线同源的 getKLineData 接口，scale 传 5/15，datalen 跨多日，
+    一次返回数百根，天然够 macd() 的 30 根门槛。
+    """
+    symbol = f"{market_of(code)}{code}"
+    data = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(
+                "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData",
+                params={"symbol": symbol, "scale": str(period), "ma": "no", "datalen": 320},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+            )
+            text = resp.text
+            s, e = text.find("(["), text.rfind("])")
+            if s >= 0 and e >= 0:
+                data = json.loads(text[s + 1:e + 1])
+            if data:
+                break
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 2:
+                print(f"[akshare] direct min sina {code}/{period} failed: {type(exc).__name__}")
+            time.sleep(1)
+    if not data:
+        return None
+    try:
+        df = pd.DataFrame(data)
+        for col in ("open", "high", "low", "close", "volume"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        return df if not df.empty else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @retry_on_rate_limit()
 def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | None:
-    """用新浪分钟线取代东财 push2。
+    """分钟线主源走新浪直连，akshare 封装仅作兜底。
 
-    start 参数仅为兼容旧调用签名而保留——新浪 stock_zh_a_minute 返回最近数百根
-    分钟线（跨多日），无需指定起始日；用 end 截断到当前刻即可。
+    start 参数仅为兼容旧调用签名而保留——新浪接口一次返回数百根跨日分钟线，
+    无需指定起始日；用 end 截断到当前刻即可。
     """
     # key 必须包含 end（当前刻），否则 50 刻之间会复用同一份缓存，拿到的始终是
     # 第一刻的陈旧快照，导致每刻的 5/15 分钟 MACD 与收盘价完全相同。
@@ -443,18 +483,27 @@ def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | No
     cached = read_cache(key, MIN_CACHE_TTL)
     if cached is not None:
         return cached.copy()
-    if HIST_MIN_SINA is None:
-        return None
-    try:
-        df = HIST_MIN_SINA(symbol=f"{market_of(code)}{code}", period=period, adjust="")
-        if df is None or df.empty:
-            return None
+
+    # 主源：直连新浪（不依赖 akshare 函数是否存在）。
+    df = _min_sina_direct(code, period)
+    if df is not None and not df.empty:
         out = _normalize_min_sina(df, end)
         if out is not None and not out.empty:
             write_cache(key, out)
             return out
-    except Exception as exc:  # noqa: BLE001
-        print(f"[akshare] sina min failed {code}/{period}: {type(exc).__name__}")
+
+    # 兜底：akshare 封装（仅当个别环境仍保留 stock_zh_a_minute 时生效）。
+    if HIST_MIN_SINA is not None:
+        try:
+            df = HIST_MIN_SINA(symbol=f"{market_of(code)}{code}", period=period, adjust="")
+            if df is None or df.empty:
+                return None
+            out = _normalize_min_sina(df, end)
+            if out is not None and not out.empty:
+                write_cache(key, out)
+                return out
+        except Exception as exc:  # noqa: BLE001
+            print(f"[akshare] sina min failed {code}/{period}: {type(exc).__name__}")
     return None
 
 
