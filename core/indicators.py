@@ -40,7 +40,13 @@ def limit_up_count(daily: pd.DataFrame | None, days: int = 3) -> int:
     """Count limit-up days in the previous `days` trading days, excluding today."""
     if daily is None or daily.empty or len(daily) < 2:
         return 0
-    df = daily.sort_values("日期").copy()
+    # 兼容腾讯英文列名(date)/中文列名(日期)/无日期列三种情况，杜绝 KeyError:'日期'。
+    if "日期" in daily.columns:
+        df = daily.sort_values("日期").copy()
+    elif "date" in daily.columns:
+        df = daily.sort_values("date").copy()
+    else:
+        df = daily.copy()  # 无日期列时按现有顺序，不排序也能算涨停次数
     body = df.iloc[:-1].tail(days)
     pct = _series(body, "涨跌幅")
     if pct is None:
