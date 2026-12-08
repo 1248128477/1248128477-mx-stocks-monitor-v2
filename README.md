@@ -63,11 +63,11 @@ scripts/     扫描 run_scan / 补推 send_feishu / 次日回填 backfill / 样�
 
 ## GitHub Secrets
 
+- `EM_API_KEY`（**重要，勿删**）：东方财富妙想选股 API Key，从 `https://ai.eastmoney.com/skills`
+  登录后复制。这是当前主数据源，配了它扫描从 23 分钟降到约 40 秒；**删除后会回退新浪全量慢速源**。
 - `FEISHU_WEBHOOK`：飞书自定义机器人 webhook
 - `FEISHU_SECRET`：飞书签名密钥
 - `GITHUB_TOKEN`：由 GitHub Actions 自动提供，用于 push 和触发 Pages
-
-旧项目中的 `EM_API_KEY` / MCP 相关 secret 不再使用，可以删除。
 
 ## cron-job.org 配置（唯一外部定时源）
 
