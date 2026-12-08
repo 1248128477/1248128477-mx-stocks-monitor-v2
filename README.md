@@ -28,13 +28,38 @@ MACD 折中版口径：`DIF>0` 且 `MACD 柱>0`；「且动能转强」额外要
 ## 目录
 
 ```text
-config/      常量、字段、条件时刻
+config/      常量、字段、条件时刻（含分钟线回溯天数、推送等待参数）
 core/        akshare 兼容层、指标、筛选、CSV、渲染、飞书
 data/        6 份 CSV（3 主表 + 3 个 18 刻长表）
 web/         6 个静态页面
-scripts/     扫描、补推、重建页面
+scripts/     扫描 run_scan / 补推 send_feishu / 次日回填 backfill / 样例生成 gen_samples / 重建页面 build_pages
 .github/     workflow_dispatch 工作流
 ```
+
+## 关键口径与修复说明
+
+- **MACD 口径（对齐东方财富 APP）**：APP 的"MACD值"= **柱 = 2×(DIF−DEA)**，不是 DIF；
+  "MACD>0"只看柱>0。三只实测票（兴森科技/若羽臣/东百集团）的 APP 值均与柱精确吻合，
+  与 DIF 完全不符。代码里 `MACD`/`15分钟MACD`/`5分钟MACD` 字段均填柱值，`macd_ok` 判定
+  也只看柱>0。"动能转强"为 APP 专有判定，本地按柱>0 放行以免误杀。
+- **15 分钟 MACD**：A 股单日只有 16 根 15 分钟 K 线，达不到 `MACD(12,26,9)` 所需的
+  30 根历史。分钟线数据源已由东财 push2 **全面切换为新浪**（`stock_zh_a_minute`，
+  单次返回约 1970 根、覆盖 6 个月且含当前进行中的 K 线），按当前刻 `end` 截断后计算，
+  因此 **50 刻每一刻都有真实的 5/15 分钟 MACD 值**。新浪英文列名在兼容层映射为中文；
+  分钟线缓存 key 含结束时刻，避免各刻之间复用同一份陈旧快照。
+- **当日新增卡片**：按 (代码+条件+首次入选日期) 去重，只有当天首次入选才推送，同一只票
+  不会在后续每个刻被重复推送。
+- **15 分钟卡片**：本地 CSV 无目标刻数据时，改为轮询从远端 main 拉取最新 CSV 复核
+  （`PUSH_WAIT_ATTEMPTS × PUSH_WAIT_SECONDS`），解决抓取与推送 workflow 各自 checkout
+  导致的竞态；复核仍无数据则不推空卡片。
+- **行情兜底**：实时快照仍用东财；若限流降级到新浪快照（缺量比/换手/市值/振幅）时，
+  本刻直接跳过并告警，不把"数据缺失"误判为"今日无信号"。注意这与分钟线不同——分钟线
+  已固定走新浪，因为 MACD 只需收盘价，不受新浪缺量比/换手字段影响。
+- **次日回填**：每日 15:00 扫描后自动回填"待跟踪"历史行的次日收盘/最高/策略收益与跟踪
+  状态；也可手动 `python scripts/backfill.py`。
+- **部署**：`pages.yml` 监听 `data/**`、`web/**` 的 push 自动部署，扫描脚本不再显式 dispatch，
+  避免 push + dispatch 双重触发互相取消。
+- **依赖**：akshare / pandas 精确锁版本，防止 akshare 接口改名导致线上崩溃。
 
 ## GitHub Secrets
 
@@ -73,6 +98,8 @@ Body:
 ```bash
 python -m pip install -r requirements.txt
 DRY_RUN=1 SCAN_NOW="2026-12-07 15:00" FORCE=1 python scripts/run_scan.py
+python scripts/backfill.py            # 手动回填次日表现
+python scripts/gen_samples.py         # 重新生成自洽样例数据（离线演示用）
 python scripts/build_pages.py
 ```
 

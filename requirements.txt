@@ -1,2 +1,4 @@
-akshare>=1.20.46,<2.0.0
-pandas>=2.0.0
+# 精确锁定：akshare 接口改名频繁（如 stock_zh_a_hist -> stock_zh_a_hist_em），
+# 放宽版本范围会在升级后直接让抓取脚本报错。已用 1.20.46 验证核心接口可用。
+akshare==1.20.46
+pandas==2.2.3
