@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import time
 from datetime import datetime
@@ -308,8 +309,146 @@ def write_cache(key: str, value) -> None:
         pass
 
 
+def _tencent_enrich_candidates(df: pd.DataFrame) -> pd.DataFrame:
+    """用腾讯批量快照给妙想候选补齐：今开/振幅/成交额/流通市值/量比。
+
+    妙想返回代码/名称/现价/涨幅/量比/换手/总市值，但 make_base 还需要今开
+    （基准价）、振幅、成交额、流通市值。腾讯 qt.gtimg.cn 一次批量查多只，
+    字段索引：3现价 4昨收 5今开 33最高 34最低 37成交额(万) 44流通市值(亿)
+    45总市值(亿) 49量比。注意 43 是流通股本(亿股)不是市值，别用错。"""
+    out = df.copy()
+    if out.empty:
+        return out
+    syms = [f"{market_of(c)}{c}" for c in out["代码"].tolist()]
+    data: dict[str, tuple] = {}
+    batch = 80
+    for i in range(0, len(syms), batch):
+        chunk = syms[i:i + batch]
+        try:
+            resp = requests.get(
+                "https://qt.gtimg.cn/q=" + ",".join(chunk),
+                headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
+            )
+            text = resp.content.decode("gbk", errors="replace")
+            for line in text.split(";"):
+                if "=" not in line or '"' not in line:
+                    continue
+                f = line.split('"')[1].split("~")
+                if len(f) <= 49:
+                    continue
+                try:
+                    code = f[2]
+                    prev, openp = float(f[4]), float(f[5])
+                    high, low = float(f[33]), float(f[34])
+                    amount = float(f[37])       # 万元
+                    flow_cap = float(f[44])     # 流通市值(亿)
+                    total_cap = float(f[45])    # 总市值(亿)
+                    ratio = float(f[49])
+                    amp = round((high - low) / prev * 100, 4) if prev else 0.0
+                    data[code] = (openp, amp, amount, flow_cap * 1e8, total_cap * 1e8, ratio)
+                except (ValueError, TypeError, IndexError):
+                    continue
+        except Exception as exc:  # noqa: BLE001
+            print(f"[akshare] tencent enrich batch {i // batch} failed: {type(exc).__name__}")
+    if not data:
+        return out
+    codes = out["代码"].tolist()
+    out["今开"] = [data.get(c, (None,))[0] for c in codes]
+    out["振幅"] = [data.get(c, (None, None))[1] for c in codes]
+
+    def _merge_from_tencent(col: str, idx: int):
+        """腾讯有值用腾讯，没值保留妙想原始值（单位同为元），避免漏票时变 NaN。"""
+        if col not in out.columns:
+            out[col] = [data.get(c, (None,) * (idx + 1))[idx] for c in codes]
+            return
+        merged = []
+        for c, old in zip(codes, out[col].tolist()):
+            tv = data.get(c)
+            if tv and len(tv) > idx and tv[idx] is not None:
+                merged.append(tv[idx])
+            else:
+                merged.append(old)
+        out[col] = merged
+
+    _merge_from_tencent("成交额", 2)
+    _merge_from_tencent("流通市值", 3)
+    _merge_from_tencent("总市值", 4)
+    # 妙想的量比为准，腾讯量比兜底（妙想字段缺失时）
+    if "量比" not in out.columns:
+        out["量比"] = [data.get(c, (None, None, None, None, None))[5] for c in codes]
+    print(f"[akshare] tencent enriched {len(data)} mx candidates")
+    return out
+
+
+def _cn_money_to_yuan(v) -> float:
+    """把「201.85亿」「11.59亿」「753.76万」等中文金额字符串转成「元」数值。
+
+    妙想选股接口返回的市值/成交额带中文单位，直接 pd.to_numeric 会变 NaN，
+    导致 prefilter 误杀候选。这里先解析单位再转元，与下游 make_base /1e8 得亿
+    的口径一致。纯数字按「元」原样返回。
+    """
+    if v is None:
+        return float("nan")
+    s = str(v).strip().replace(",", "")
+    if not s:
+        return float("nan")
+    mult = 1.0
+    if s.endswith("万亿"):
+        mult, s = 1e12, s[:-2]
+    elif s.endswith("亿"):
+        mult, s = 1e8, s[:-1]
+    elif s.endswith("万"):
+        mult, s = 1e4, s[:-1]
+    try:
+        return float(s) * mult
+    except ValueError:
+        return float("nan")
+
+
+def fetch_spot_mx() -> pd.DataFrame | None:
+    """妙想 API 主源：一次请求拿粗筛候选，腾讯批量补齐缺失字段。
+
+    失败（无 key / 401 / 网络）返回 None，由 fetch_spot 回退到新浪全量源。
+    """
+    try:
+        from core.mx_client import fetch_candidates
+        rows = fetch_candidates()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[akshare] mx spot unavailable: {type(exc).__name__}: {exc}")
+        return None
+    if not rows:
+        print("[akshare] mx spot returned 0 candidates")
+        return None
+    df = pd.DataFrame(rows)
+    # 普通数值字段（无单位）
+    for col in ("最新价", "涨跌幅", "量比", "换手率"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    # 带中文单位的金额字段：先解析单位成「元」，不要直接 to_numeric（会变 NaN）
+    for col in ("总市值", "流通市值", "成交额"):
+        if col in df.columns:
+            df[col] = df[col].map(_cn_money_to_yuan)
+    df = _tencent_enrich_candidates(df)
+    print(f"[akshare] mx spot ok: {len(df)} candidates")
+    return df
+
+
 @retry_on_rate_limit()
 def fetch_spot() -> pd.DataFrame:
+    cached = read_cache("spot_em", 600)
+    if cached is not None:
+        return cached.copy()
+
+    # 主源：妙想选股 API（一次请求拿粗筛候选，几十只；比新浪全量 5582 只
+    # 逐只取数快一个数量级）。失败自动回退新浪全量源。
+    if os.environ.get("MX_ENABLED", "1") != "0":
+        mx = fetch_spot_mx()
+        if mx is not None and not mx.empty:
+            # 妙想候选是"当前刻"的实时快照，不写 spot_em 缓存：否则同进程内
+            # 后续刻（loop 模式）会复用第一刻的价格。每个 Actions run 本来就是
+            # 全新环境，不缓存也不损失跨 run 复用。
+            return mx
+
     cached = read_cache("spot_em", 600)
     if cached is not None:
         return cached.copy()
