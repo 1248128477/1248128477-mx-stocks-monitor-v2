@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -234,19 +235,31 @@ def main() -> None:
     candidates = [base for base in bases if prefilter(base)]
     print(f"[scan] candidates={len(candidates)}")
 
+    # 并发 enrich：单只票要取日线/5分/15分/筹码/资金流/财报等 6 类数据，含失败重试，
+    # 串行 101 只需 20+ 分钟，5 分钟定时根本跑不完（上一轮没结束下一轮就排队）。
+    # 各线程处理不同 code，缓存按 code 分文件、requests 无状态，可安全并发。
+    workers = max(1, min(24, int(os.environ.get("SCAN_WORKERS", "10"))))
+    print(f"[scan] enrich workers={workers}")
     new_by_condition: dict[str, list[dict]] = {"A": [], "B": [], "C": []}
-    for index, base in enumerate(candidates, 1):
-        code = base["代码"]
-        try:
-            ctx = enrich(code, start, end, min_start, min_end)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[scan] enrich failed {code}: {exc}")
-            continue
-        for condition in ("A", "B", "C"):
-            if evaluate(condition, base, ctx):
-                new_by_condition[condition].append(build_row(base, ctx, condition, stamp))
-        if index % 20 == 0:
-            print(f"[scan] enriched {index}/{len(candidates)}")
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(enrich, base["代码"], start, end, min_start, min_end): base
+            for base in candidates
+        }
+        for future in as_completed(future_map):
+            base = future_map[future]
+            done += 1
+            try:
+                ctx = future.result()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[scan] enrich failed {base['代码']}: {exc}")
+                continue
+            for condition in ("A", "B", "C"):
+                if evaluate(condition, base, ctx):
+                    new_by_condition[condition].append(build_row(base, ctx, condition, stamp))
+            if done % 20 == 0 or done == len(candidates):
+                print(f"[scan] enriched {done}/{len(candidates)}")
 
     all_new: list[dict] = []
     for condition, new_rows in new_by_condition.items():
