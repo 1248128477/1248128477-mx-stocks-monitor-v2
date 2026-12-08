@@ -38,6 +38,41 @@ def to_float(value) -> float | None:
     return num(value)
 
 
+def _mx_money_yuan(value):
+    """妙想中文金额（可带「|报告期」后缀）→「元」数值，如 7556.36万→75563600。"""
+    import re
+    s = str(value or "").strip()
+    if not s or s == "—":
+        return None
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?)(万亿|亿|万)?", s)
+    if not m:
+        return None
+    try:
+        n = float(m.group(1))
+    except ValueError:
+        return None
+    mult = {"万亿": 1e12, "亿": 1e8, "万": 1e4}.get(m.group(2), 1)
+    return n * mult
+
+
+def _mx_money_div(value, divisor):
+    y = _mx_money_yuan(value)
+    return round(y / divisor, 4) if y is not None else "—"
+
+
+def _mx_num(value):
+    """妙想带后缀数值（如「50.84|2026三季报」「7.05」）→ float，忽略后缀。"""
+    import re
+    s = str(value or "").strip()
+    if not s or s == "—":
+        return "—"
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?)", s)
+    try:
+        return float(m.group(1)) if m else "—"
+    except ValueError:
+        return "—"
+
+
 def resolve_now() -> datetime:
     raw = os.environ.get("SCAN_NOW", "").strip()
     if raw:
@@ -90,6 +125,14 @@ def make_base(row: dict) -> dict:
         "市净率": field(row, "市净率"),
         "基准价(元)": field(row, "今开", "开盘价"),
         "所属行业": field(row, "所属行业", default="—"),
+        # B 专用字段：妙想一次请求直接返回，避免再靠 akshare 逐只接口抓（那些接口
+        # 在 Actions 里失败/限流会让这些字段变「—」，导致 B 恒不选）。
+        # 单位统一：主力净额/扣非净利润在 mx_client 已是「元」，这里换算成万/亿；
+        # 负债率带「|报告期」后缀，取数字部分。
+        "主力净流入(万)": _mx_money_div(field(row, "主力净额"), 10000),
+        "扣非净利润(亿)": _mx_money_div(field(row, "扣非净利润"), 1e8),
+        "资产负债率(%)": _mx_num(field(row, "资产负债率")),
+        "MA5(元)": _mx_num(field(row, "MA5")),
     }
 
 
@@ -255,6 +298,12 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"[scan] enrich failed {base['代码']}: {exc}")
                 continue
+            # B 专属字段：妙想一次请求已带回（实时且稳）。若 akshare 逐只接口
+            # 失败让 ctx 为「—」，就用妙想值补上；两个都有值时以 akshare 为准。
+            # 这样 B 不再因某个 akshare 接口抖动而全军覆没。
+            for _k in ("主力净流入(万)", "扣非净利润(亿)", "资产负债率(%)", "MA5(元)"):
+                if to_float(ctx.get(_k)) is None and to_float(base.get(_k)) is not None:
+                    ctx[_k] = base[_k]
             for condition in ("A", "B", "C"):
                 if evaluate(condition, base, ctx):
                     new_by_condition[condition].append(build_row(base, ctx, condition, stamp))
