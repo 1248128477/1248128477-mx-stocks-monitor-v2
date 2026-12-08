@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pickle
 import time
 from datetime import datetime
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import akshare as ak
 import pandas as pd
+import requests
 
 from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL
 
@@ -41,6 +43,114 @@ def market_of(code: str) -> str:
     if code.startswith(("5", "6", "9")):
         return "sh"
     return "sz"
+
+
+# 东财 clist 直连兜底：akshare 的 stock_zh_a_spot_em 底层写死 push2.eastmoney.com，
+# 该主域在实网/Actions 常返回 502；而 82.push2.eastmoney.com 子域可用。直连拿全字段
+# 快照（含量比/换手/市值/振幅/今开/主力净流入），避免回退新浪缺字段导致整刻跳过。
+_EM_SPOT_HOSTS = ("82.push2.eastmoney.com", "push2.eastmoney.com")
+_EM_SPOT_FIELDS = {
+    "f12": "代码", "f14": "名称", "f2": "最新价", "f3": "涨跌幅",
+    "f4": "涨跌额", "f5": "成交量", "f6": "成交额", "f7": "振幅",
+    "f8": "换手率", "f10": "量比", "f9": "市盈率-动态", "f23": "市净率",
+    "f20": "总市值", "f21": "流通市值", "f17": "今开", "f18": "昨收",
+    "f22": "涨速", "f62": "主力净流入-净额",
+}
+_EM_SPOT_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"  # 沪深主板+创业+科创，排除北证
+
+
+def _spot_em_direct() -> pd.DataFrame | None:
+    """直连东财可用子域分页拉全市场快照，映射成 akshare spot_em 的中文列名。"""
+    fields = ",".join(_EM_SPOT_FIELDS)
+    for host in _EM_SPOT_HOSTS:
+        rows: list[dict] = []
+        total = 0
+        empty_pages = 0
+        for pn in range(1, 60):
+            diff = None
+            # 东财偶发 502/空响应：单页重试 3 次，仍失败则跳过该页，不让整批前功尽弃。
+            for attempt in range(3):
+                try:
+                    resp = requests.get(
+                        f"https://{host}/api/qt/clist/get",
+                        params={
+                            "pn": pn, "pz": 100, "po": 1, "np": 1,
+                            "fltt": 2, "invt": 2, "fid": "f3",
+                            "fs": _EM_SPOT_FS, "fields": fields,
+                        },
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=20,
+                    )
+                    payload = resp.json()
+                    data = payload.get("data") or {}
+                    diff = data.get("diff") or []
+                    total = int(data.get("total", 0) or 0)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if attempt == 2:
+                        print(f"[akshare] direct spot {host} page {pn} failed: {type(exc).__name__}")
+                    time.sleep(1)
+            if not diff:
+                empty_pages += 1
+                # 连续 2 页拿不到数据视为到底/被限流，停止翻页（total 有时返回 0）。
+                if empty_pages >= 2:
+                    break
+                continue
+            empty_pages = 0
+            rows.extend(diff)
+            if total and len(rows) >= total:
+                break
+        if rows:
+            df = pd.DataFrame(rows).rename(columns=_EM_SPOT_FIELDS)
+            # fltt=2 下停牌/无值字段可能是 "-"；统一转数值，缺失留 NaN。
+            for col in ("最新价", "涨跌幅", "换手率", "量比", "振幅",
+                        "总市值", "流通市值", "今开", "成交额", "主力净流入-净额"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+            print(f"[akshare] direct spot ok via {host}: {len(df)}/{total} rows")
+            return df
+    return None
+
+
+def _daily_sina_direct(code: str, start_date: str, end_date: str) -> pd.DataFrame | None:
+    """新浪日线直连兜底：东财 push2his(502)/腾讯 qfq(501) 全挂时仍能算日线 MACD。"""
+    symbol = f"{market_of(code)}{code}"
+    data = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(
+                "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData",
+                params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": 320},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+            )
+            text = resp.text
+            s, e = text.find("(["), text.rfind("])")
+            if s >= 0 and e >= 0:
+                data = json.loads(text[s + 1:e + 1])
+            if data:
+                break
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 2:
+                print(f"[akshare] direct daily sina {code} failed: {type(exc).__name__}")
+            time.sleep(1)
+    if not data:
+        return None
+    try:
+        df = pd.DataFrame(data).rename(columns={
+            "day": "日期", "open": "开盘", "high": "最高",
+            "low": "最低", "close": "收盘", "volume": "成交量",
+        })
+        for col in ("开盘", "最高", "最低", "收盘", "成交量"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        # start_date/end_date 为 YYYYMMDD，按字符串比较过滤即可。
+        df["日期"] = df["日期"].astype(str).str.replace("-", "")
+        df = df[(df["日期"] >= start_date) & (df["日期"] <= end_date)].copy()
+        return df if not df.empty else None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[akshare] direct daily sina {code} failed: {type(exc).__name__}")
+        return None
 
 
 def _is_rate_limit(exc: Exception) -> bool:
@@ -111,6 +221,12 @@ def fetch_spot() -> pd.DataFrame:
                 return df
         except Exception as exc:  # noqa: BLE001
             print(f"[akshare] spot_em unavailable: {type(exc).__name__}")
+    # akshare spot_em 写死的 push2 主域常被限流(502)，改走可用子域直连，拿全字段
+    # 快照（含量比/换手/市值），避免退化到缺字段的新浪源导致整刻被 prefilter 清空。
+    df = _spot_em_direct()
+    if df is not None and not df.empty:
+        write_cache("spot_em", df)
+        return df
     if SPOT_SINA is not None:
         print("[akshare] fallback to Sina spot (missing ratio/turnover/market-cap fields)")
         df = SPOT_SINA()
@@ -159,6 +275,12 @@ def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | Non
                 return df
         except Exception:  # noqa: BLE001
             pass
+    # 东财 push2his(502)/腾讯 qfq(501) 全挂时的最后兜底：新浪日线直连。
+    # 没有它 macd_daily 恒为 None，A/B/C 条件里"日线MACD>0"永远不成立。
+    df = _daily_sina_direct(code, start_date, end_date)
+    if df is not None and not df.empty:
+        write_cache(key, df)
+        return df
     return None
 
 
