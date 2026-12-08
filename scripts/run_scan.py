@@ -79,13 +79,14 @@ def make_base(row: dict) -> dict:
         "市净率": field(row, "市净率"),
         "基准价(元)": field(row, "今开", "开盘价"),
         "所属行业": field(row, "所属行业", default="—"),
-        "概念题材": field(row, "概念题材", default="—"),
     }
 
 
 def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dict:
     ctx: dict = {
-        "MACD": "—", "15分钟MACD": "—", "5分钟MACD": "—",
+        "MACD": "—", "MACD柱": "—", "上一根MACD柱": "—",
+        "15分钟MACD": "—", "15分钟MACD柱": "—", "15分钟上一根MACD柱": "—",
+        "5分钟MACD": "—", "MACD口径": "—",
         "MA5(元)": "—", "近3日涨停次数": "—",
         "获利比例": "—", "平均成本(元)": "—",
         "90成本-低(元)": "—", "90成本-高(元)": "—",
@@ -104,6 +105,10 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dic
         ctx["macd_daily"] = daily_macd
         if daily_macd:
             ctx["MACD"] = round(daily_macd["dif"], 4)
+            ctx["MACD柱"] = round(daily_macd["hist"], 4)
+            ctx["上一根MACD柱"] = (
+                round(daily_macd["prev_hist"], 4) if daily_macd["prev_hist"] is not None else "—"
+            )
         ctx["MA5(元)"] = moving_average(closes, 5) or "—"
         ctx["近3日涨停次数"] = limit_up_count(daily, 3)
     else:
@@ -117,6 +122,10 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dic
         ctx[f"macd_{key}"] = snapshot
         if snapshot:
             ctx[f"{key}分钟MACD"] = round(snapshot["dif"], 4)
+            ctx[f"{key}分钟MACD柱"] = round(snapshot["hist"], 4)
+            ctx[f"{key}分钟上一根MACD柱"] = (
+                round(snapshot["prev_hist"], 4) if snapshot["prev_hist"] is not None else "—"
+            )
             ctx[f"{key}分钟收盘价(元)"] = round(closes[-1], 4)
             pct_col = next((c for c in ("涨跌幅", "pct_chg") if c in frame.columns), None)
             if pct_col:
@@ -161,6 +170,11 @@ def build_row(base: dict, ctx: dict, condition: str, stamp: str) -> dict:
     row["记录日期"] = stamp[:10]
     point = stamp.replace(" ", " ")
     row["选股条件"] = condition
+    row["MACD口径"] = {
+        "A": "日线=折中版+动能转强；15分钟=折中版+动能转强",
+        "B": "日线=折中版；15分钟=折中版",
+        "C": "日线=折中版；15分钟=折中版+动能转强",
+    }.get(condition, "—")
     row["首次入选日期"] = stamp[:10]
     row["首次入选时间"] = stamp[11:16]
     row["最近入选时间"] = stamp[11:16]

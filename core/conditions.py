@@ -85,8 +85,8 @@ def evaluate(condition: str, base: dict, ctx: dict) -> bool:
             ma5 is not None and price is not None and price > ma5,
             limit_ups is not None and limit_ups == 0,
             debt is not None and debt < 70,
-            macd_ok(ctx.get("macd_daily"), True),
-            macd_ok(ctx.get("macd_15"), True),
+            macd_ok(ctx.get("macd_daily"), False),
+            macd_ok(ctx.get("macd_15"), False),
             price is not None and open_price is not None and price > open_price,
         ])
 
