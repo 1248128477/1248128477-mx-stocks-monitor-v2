@@ -91,8 +91,14 @@ def collect_slot_rows(slot: str, date_text: str) -> list[dict]:
 def main() -> None:
     now = resolve_now()
     slot, delta = floor_slot(now)
-    if slot not in SLOTS_18 or delta > 5:
-        print(f"[feishu] now={now:%H:%M} slot={slot} delta={delta}, skip")
+    # 只在 18 刻后 0~5 分钟内推送。delta<0 表示还没到该刻（如开盘前的凌晨、
+    # 午休前），delta>5 表示已过窗口（如收盘后、非刻点手动触发）——两种情况
+    # 都直接跳过，避免空转远端轮询 80 秒还查不到数据。
+    if slot not in SLOTS_18 or delta < 0 or delta > 5:
+        reason = "未到该刻" if delta < 0 else "已过推送窗口" if delta > 5 else "非18刻"
+        print(f"[feishu] now={now:%H:%M} slot={slot} delta={delta}（{reason}）, skip。")
+        print("[feishu] 本 workflow 只负责发15分钟飞书卡片，不抓数据/不写CSV/不生成页面；"
+              "如要测试数据请用 test_push=true，如要补数据请跑5分钟扫描 workflow。")
         return
     date_text = now.strftime("%Y-%m-%d")
     rows = collect_slot_rows(slot, date_text)
