@@ -19,7 +19,9 @@ permissions:
 
 concurrency:
   group: monitor
-  cancel-in-progress: false
+  # 上一轮没跑完时取消排队中的旧 run，避免堆积（截图里一堆 13-16s 就取消的
+  # run 就是堆积表现）。妙想模式单轮很快，正常不会触发取消。
+  cancel-in-progress: true
 
 jobs:
   scan:
@@ -32,6 +34,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          # 缓存 pip：akshare 依赖超重（pandas/numpy/lxml...），冷启动装一次要几十秒，
+          # 缓存后命中只需几秒。这是原来 23 分钟的隐藏大头之一。
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: pip install -r requirements.txt -q
@@ -47,4 +53,7 @@ jobs:
           FORCE: ${{ github.event.inputs.force == 'true' && '1' || '' }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          # 妙想选股 API Key（仓库 Settings → Secrets → Actions 新建 EM_API_KEY）。
+          # 未配置时脚本自动回退到新浪全量源，不影响运行。
+          EM_API_KEY: ${{ secrets.EM_API_KEY }}
         run: python scripts/run_scan.py
