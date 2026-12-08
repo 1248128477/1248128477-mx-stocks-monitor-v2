@@ -1,13 +1,8 @@
 name: 部署监控页面
 
-# 代码/数据推送后自动部署；抓取 workflow 也可 workflow_dispatch 触发；不保留 GitHub schedule。
+# 页面部署已合并进 monitor.yml 的 scan job（在扫描后直接用本地最新文件部署）。
+# 本 workflow 仅保留手动入口，作为兜底/调试用，不再监听 push，避免与 monitor.yml 双部署互相 cancel。
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'web/**'
-      - 'data/**'
-      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:

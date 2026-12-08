@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: monitor
@@ -31,6 +33,9 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,3 +76,25 @@ jobs:
           # 未配置时脚本自动回退到新浪全量源，不影响运行。
           EM_API_KEY: ${{ secrets.EM_API_KEY }}
         run: python scripts/run_scan.py
+
+      # 关键修复：GITHUB_TOKEN 的 push 不会触发其他 workflow（GitHub 防循环机制），
+      # 原来依赖 data/** push 触发 pages.yml 的部署永远不会发生——CSV 有数据但
+      # 页面停在最初空页。改为在扫描后直接用本地刚生成的最新文件部署 GitHub Pages。
+      - name: Prepare site
+        if: ${{ github.event.inputs.test_push != 'true' }}
+        run: |
+          mkdir -p _site
+          cp web/*.html _site/
+          cp data/*.csv _site/
+          cp web/indexA.html _site/index.html
+
+      - name: Upload pages artifact
+        if: ${{ github.event.inputs.test_push != 'true' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: ${{ github.event.inputs.test_push != 'true' }}
+        uses: actions/deploy-pages@v4
