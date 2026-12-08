@@ -3,21 +3,22 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
-import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from config.settings import CST, DERIVED_FIELDS, MAIN_FIELDS, TICKS_50  # noqa: E402
+from config.settings import CST, DERIVED_FIELDS, MAIN_FIELDS, TICKS_50, MIN_HISTORY_DAYS  # noqa: E402
 from core import akshare_client as client  # noqa: E402
 from core.conditions import evaluate, is_excluded, num  # noqa: E402
-from core.data_store import derive_15min, main_path, derived_path, merge_rows, read_csv, write_csv  # noqa: E402
+from core.data_store import (  # noqa: E402
+    derive_15min, main_path, derived_path, merge_rows,
+    read_csv, row_key, write_csv,
+)
 from core.feishu import send_daily_card  # noqa: E402
 from core.indicators import limit_up_count, macd, moving_average  # noqa: E402
 from core.renderer import render_all  # noqa: E402
@@ -44,6 +45,15 @@ def resolve_now() -> datetime:
 
 
 def prefilter(base: dict) -> bool:
+    """粗筛：只做三套条件（A/B/C）的并集下限，绝不误杀任一条件的候选。
+
+    各条件正式门槛在 conditions.evaluate 里判定；这里只过滤"三套都不可能中"的票，
+    下限取三套中最宽松者（以手机 B 条件为准，B 是三套里最宽松的）：
+      涨幅：B 介于 1-5（A/C 要 2.5-5）→ 下限 1
+      量比：三套都要 >1.2 → 下限 1.2
+      换手：B 要 3-12（A/C 要 5-10）→ 下限 3
+      市值：B 流通市值可低到 20 亿 → 下限 20
+    """
     if is_excluded(base["代码"], base["名称"]):
         return False
     pct = to_float(base.get("当日涨幅(%)"))
@@ -51,10 +61,10 @@ def prefilter(base: dict) -> bool:
     turnover = to_float(base.get("换手率(%)"))
     cap = to_float(base.get("总市值(亿)")) or to_float(base.get("流通市值(亿)")) or 0
     return bool(
-        pct is not None and 1.8 <= pct <= 5.2
-        and vr is not None and vr > 1.1
-        and turnover is not None and turnover >= 2.8
-        and cap >= 45
+        pct is not None and pct >= 1
+        and vr is not None and vr > 1.2
+        and turnover is not None and turnover >= 3
+        and cap >= 20
     )
 
 
@@ -104,7 +114,9 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dic
         daily_macd = macd(closes)
         ctx["macd_daily"] = daily_macd
         if daily_macd:
-            ctx["MACD"] = round(daily_macd["dif"], 4)
+            # 对齐东方财富 APP："MACD值"=柱=2×(DIF−DEA)，不是 DIF。
+            # 实测三只票的 APP 值（2.00/0.55/0.14）与 hist 精确吻合，与 dif 完全不符。
+            ctx["MACD"] = round(daily_macd["hist"], 4)
             ctx["MACD柱"] = round(daily_macd["hist"], 4)
             ctx["上一根MACD柱"] = (
                 round(daily_macd["prev_hist"], 4) if daily_macd["prev_hist"] is not None else "—"
@@ -121,7 +133,8 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dic
         snapshot = macd(closes)
         ctx[f"macd_{key}"] = snapshot
         if snapshot:
-            ctx[f"{key}分钟MACD"] = round(snapshot["dif"], 4)
+            # 同上：APP 的"X分钟MACD值"=柱=2×(DIF−DEA)，不是 DIF。
+            ctx[f"{key}分钟MACD"] = round(snapshot["hist"], 4)
             ctx[f"{key}分钟MACD柱"] = round(snapshot["hist"], 4)
             ctx[f"{key}分钟上一根MACD柱"] = (
                 round(snapshot["prev_hist"], 4) if snapshot["prev_hist"] is not None else "—"
@@ -180,32 +193,17 @@ def build_row(base: dict, ctx: dict, condition: str, stamp: str) -> dict:
     row["最近入选时间"] = stamp[11:16]
     row["入选时点明细"] = point
     row["对比基准"] = "开盘价"
+    # 高于基准(%)：现价相对开盘价的百分比，此前从未计算，恒为"—"。
+    price = num(base.get("现价(元)"))
+    base_price = num(base.get("基准价(元)"))
+    if price is not None and base_price not in (None, 0):
+        row["高于基准(%)"] = round((price - base_price) / base_price * 100, 2)
     row["跟踪状态"] = "待跟踪"
     return row
 
 
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=False).stdout.strip()
-
-
-def trigger_pages() -> None:
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not token:
-        print("[pages] GITHUB_TOKEN missing, skip")
-        return
-    request = urllib.request.Request(
-        "https://api.github.com/repos/1248128477/monitor/actions/workflows/pages.yml/dispatches",
-        data=b'{"ref":"main"}',
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        print("[pages] dispatch", response.status)
 
 
 def main() -> None:
@@ -218,11 +216,20 @@ def main() -> None:
     date_text = now.strftime("%Y-%m-%d")
     start = (now - timedelta(days=180)).strftime("%Y%m%d")
     end = now.strftime("%Y%m%d")
-    min_start = f"{date_text} 09:30:00"
-    min_end = f"{date_text} 15:00:00"
+    # 15 分钟 K 线单日仅 16 根，达不到 macd() 要求的 30 根，导致 macd_15 恒为 None、
+    # A/B/C 三套条件永远无法命中。改为取跨多日历史分钟线，最后一根即当前刻快照，
+    # 这样 50 刻每一刻都能算出真实的 15 分钟（及 5 分钟）MACD 值。
+    min_start = f"{(now - timedelta(days=MIN_HISTORY_DAYS)).strftime('%Y-%m-%d')} 09:30:00"
+    min_end = f"{stamp}:00"
 
     print(f"[scan] start {stamp} dry_run={DRY_RUN}")
-    spot = client.normalize_spot(client.fetch_spot())
+    spot_raw = client.fetch_spot()
+    # 东财限流回退到新浪源时，量比/换手率/市值/振幅字段缺失，prefilter 会把所有
+    # 候选过滤掉。此时跳过本刻并明确告警，绝不把"数据缺失"误判为"今日无信号"。
+    if getattr(spot_raw, "empty", True) or "_degraded" in spot_raw.columns:
+        print("[scan] 行情源降级（缺少量比/换手率/市值字段），本刻跳过，不推送")
+        return
+    spot = client.normalize_spot(spot_raw)
     bases = [make_base(row) for _, row in spot.iterrows()]
     candidates = [base for base in bases if prefilter(base)]
     print(f"[scan] candidates={len(candidates)}")
@@ -244,14 +251,29 @@ def main() -> None:
     all_new: list[dict] = []
     for condition, new_rows in new_by_condition.items():
         existing = read_csv(main_path(condition))
+        # 当日新增判定：只有合并前 (代码, 条件, 首次入选日期) 尚不存在，才算"新增"。
+        # 否则同一只票在后续每个刻都会被重复推送"当日新增"卡片。
+        existing_keys = {row_key(row) for row in existing}
+        daily_new = [row for row in new_rows if row_key(row) not in existing_keys]
         merged = merge_rows(existing, new_rows)
         write_csv(main_path(condition), merged, MAIN_FIELDS)
         write_csv(derived_path(condition), derive_15min(merged), DERIVED_FIELDS)
-        all_new.extend(new_rows)
-        print(f"[scan] {condition}: +{len(new_rows)} total={len(merged)}")
+        all_new.extend(daily_new)
+        print(f"[scan] {condition}: hits={len(new_rows)} daily_new={len(daily_new)} total={len(merged)}")
 
     render_all()
     print(f"[scan] new hits={len(all_new)}")
+
+    # 收盘刻（15:00）顺带回填历史行的次日表现，避免"次日收盘/策略收益/跟踪状态"
+    # 永远为"—"。必须在 git 提交之前执行，让回填结果随本次扫描一起提交、部署。
+    if tick == "15:00" and not DRY_RUN:
+        try:
+            from scripts.backfill import backfill_all
+            n = backfill_all(date_text)
+            print(f"[scan] backfilled next-day rows: {n}")
+            render_all()  # 回填改了数据，重新生成页面
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] backfill failed (non-fatal): {exc}")
 
     if DRY_RUN:
         print("[scan] dry run, skip git/pages/feishu")
@@ -261,9 +283,11 @@ def main() -> None:
         git("add", "-A")
         git("commit", "-m", f"chore: scan {stamp}")
         git("push", "origin", "HEAD")
+        print("[scan] pushed; pages.yml auto-deploy will trigger on data/** push")
     else:
         print("[scan] no data changes")
-    trigger_pages()
+    # 不再显式 dispatch pages.yml：pages.yml 已监听 data/** 的 push 自动部署。
+    # 之前 push + dispatch 双触发会造成同一扫描两次 Pages 部署并互相 cancel。
     if all_new:
         send_daily_card(all_new, date_text, tick)
 
