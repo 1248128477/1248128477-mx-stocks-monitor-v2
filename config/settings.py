@@ -72,3 +72,14 @@ NAV_ITEMS = [
 
 MAX_ITEMS_PER_CARD = 30
 PAGE_SIZE = 100
+
+# 分钟线回溯天数：A 股单日只有 16 根 15 分钟 K 线，不足 macd() 所需 30 根。
+# 取多日历史分钟线后再计算 MACD，保证 5/15 分钟指标在 50 刻都有值。
+MIN_HISTORY_DAYS = 12
+# 分钟线缓存 TTL（秒）：同一刻内复用，跨刻重新拉取，避免拿到上一刻的陈旧值。
+MIN_CACHE_TTL = 300
+# 行情缓存过期后仍允许降级使用的最长秒数（东财 push2 限流时兜底）。
+SPOT_STALE_TTL = 7200
+# 15 分钟卡片推送前等待 CSV 就绪的轮询参数。
+PUSH_WAIT_ATTEMPTS = 4
+PUSH_WAIT_SECONDS = 20
