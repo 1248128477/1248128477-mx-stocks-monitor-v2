@@ -140,11 +140,19 @@ function heartbeat(){
 }
 heartbeat();
 setInterval(heartbeat, 1000);
-setTimeout(() => location.reload(), __REFRESH_SEC__ * 1000);
+// 自动刷新时带时间戳参数绕过 GitHub Pages / 浏览器 CDN 缓存，确保拿到刚部署的最新页。
+setTimeout(() => {
+  const u = new URL(location.href);
+  u.searchParams.set('_t', Date.now());
+  location.href = u.toString();
+}, __REFRESH_SEC__ * 1000);
 """
 
 TEMPLATE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>__TITLE__</title><style>__CSS__</style></head><body>
 <header class="brand"><div class="logo">MONITOR</div><div class="sub">A/B/C 条件监控</div></header>
 <nav>__NAV__</nav>

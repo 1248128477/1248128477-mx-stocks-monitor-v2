@@ -65,7 +65,7 @@ def format_line(row: dict) -> str:
     return f"{name} ~ {code} ~ {pct}"
 
 
-def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, template: str = "blue") -> dict | None:
+def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, template: str = "blue", with_header: bool = True) -> dict | None:
     if not rows:
         return None
     grouped: dict[str, list[dict]] = {"A": [], "B": [], "C": []}
@@ -96,19 +96,23 @@ def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, tem
     ]
     if note:
         elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": note}]})
-    return {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True},
-            "header": {"title": {"tag": "plain_text", "content": title}, "template": template},
-            "elements": elements,
-        },
+    card_body: dict = {
+        "config": {"wide_screen_mode": True},
+        "elements": elements,
     }
+    # 15 分钟任务不写标题：省略整个 header 节点（飞书卡片允许无 header）。
+    if with_header:
+        card_body["header"] = {
+            "title": {"tag": "plain_text", "content": title},
+            "template": template,
+        }
+    return {"msg_type": "interactive", "card": card_body}
 
 
 def send_daily_card(rows: list[dict], date_text: str, time_text: str) -> bool:
+    # 5 分钟当日新增：标题固定为「新增」（用户要求，不带日期时间）。
     card = build_abc_card(
-        f"当日新增 {date_text} {time_text}",
+        "新增",
         rows,
         "数据源：5 分钟主表 · 有内容才推送",
         SITE_URL,
@@ -118,11 +122,13 @@ def send_daily_card(rows: list[dict], date_text: str, time_text: str) -> bool:
 
 
 def send_15min_card(rows: list[dict], slot: str) -> bool:
+    # 15 分钟任务：不写卡片标题（用户要求），header 传空标题并让 build_abc_card 省略 header。
     card = build_abc_card(
-        f"15 分钟入选 {slot}",
+        "",
         rows,
         f"数据源：18 刻派生表 · 固定刻 {slot}",
         SITE_URL + "indexA15.html",
         "blue",
+        with_header=False,
     )
     return send_card(card) if card else False
