@@ -26,7 +26,7 @@ def _first_callable(*names):
 
 SPOT_EM = _first_callable("stock_zh_a_spot_em")
 SPOT_SINA = _first_callable("stock_zh_a_spot_sina", "stock_zh_a_spot")
-HIST_DAILY_EM = _first_callable("stock_zh_a_hist_em", "stock_zh_a_hist")
+# 日线不再用东财 EM（push2his 常 502、慢失败拖累整轮），只用腾讯 + 新浪直连。
 HIST_DAILY_TX = _first_callable("stock_zh_a_hist_tx")
 # 分钟线统一走新浪：东财 push2（stock_zh_a_hist_min_em）在实网与沙箱均被限流，
 # 且单日 15 分钟线只有 16 根、不够 macd() 的 30 根门槛。新浪 stock_zh_a_minute
@@ -395,15 +395,9 @@ def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | Non
     cached = read_cache(key, 3600)
     if cached is not None:
         return cached.copy()
-    if HIST_DAILY_EM is not None:
-        try:
-            df = HIST_DAILY_EM(symbol=code, period="daily", start_date=start_date, end_date=end_date, adjust="qfq")
-            df = _normalize_daily_columns(df)
-            if df is not None and not df.empty:
-                write_cache(key, df)
-                return df
-        except Exception:  # noqa: BLE001
-            pass
+    # 日线不再先试东财 EM：其底层 push2his 在实网/Actions 常 502，慢失败一次要
+    # 卡数秒，101 只票累加是主要耗时来源。直接用腾讯（快且稳，注意它是英文列名，
+    # 由 _normalize_daily_columns 统一归一），腾讯挂了再走新浪直连兜底。
     if HIST_DAILY_TX is not None:
         try:
             df = HIST_DAILY_TX(symbol=f"{market_of(code)}{code}", start_date=start_date, end_date=end_date, adjust="qfq")
