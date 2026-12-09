@@ -82,6 +82,8 @@ jobs:
           cp web/*.html _site/
           cp data/*.csv _site/
           cp web/indexA.html _site/index.html
+          # 按日归档 CSV 也一并部署，方便在网页下载历史快照
+          if [ -d archive ]; then mkdir -p _site/archive; cp -r archive/* _site/archive/; fi
 
       - name: Upload pages artifact
         if: ${{ success() && github.event.inputs.test_push != 'true' }}

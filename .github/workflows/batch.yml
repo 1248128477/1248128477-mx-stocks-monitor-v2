@@ -1,0 +1,96 @@
+name: 一键补全天数据
+
+# 手动触发：在一个 run 内串行扫描 50 刻，重建当天 csvA/B/C + 15分钟表 + 归档。
+# 只在需要补数据时手动运行（正常盘中每 5 分钟由 monitor.yml 扫描）。
+on:
+  workflow_dispatch:
+    inputs:
+      batch_date:
+        description: '要补的日期（北京时间），如 2026-12-08，留空=今天'
+        required: false
+        default: ''
+      batch_start:
+        description: '起始刻，如 09:30，留空=当日第一刻'
+        required: false
+        default: ''
+      batch_end:
+        description: '结束刻，如 15:00，留空=当日最后一刻'
+        required: false
+        default: ''
+      batch_no_push:
+        description: '只补数据不推送飞书汇总卡片'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: monitor
+  # 与 5 分钟扫描共用 group，避免补数据和正常扫描同时写 CSV 冲突。
+  cancel-in-progress: false
+
+jobs:
+  batch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -q
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Batch scan full day
+        env:
+          BATCH_DATE: ${{ github.event.inputs.batch_date || '' }}
+          BATCH_START: ${{ github.event.inputs.batch_start || '' }}
+          BATCH_END: ${{ github.event.inputs.batch_end || '' }}
+          BATCH_NO_PUSH: ${{ github.event.inputs.batch_no_push == 'true' && '1' || '' }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          EM_API_KEY: ${{ secrets.EM_API_KEY }}
+        run: python scripts/batch_scan.py
+
+      - name: Prepare site
+        if: ${{ success() }}
+        run: |
+          mkdir -p _site
+          cp web/*.html _site/
+          cp data/*.csv _site/
+          cp web/indexA.html _site/index.html
+          # 按日归档 CSV 也一并部署，方便在网页下载历史快照
+          if [ -d archive ]; then mkdir -p _site/archive; cp -r archive/* _site/archive/; fi
+
+      - name: Upload pages artifact
+        if: ${{ success() }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: batch
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
