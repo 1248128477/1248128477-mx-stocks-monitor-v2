@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from config.settings import CST, DERIVED_FIELDS, MAIN_FIELDS, TICKS_50, MIN_HISTORY_DAYS  # noqa: E402
 from core import akshare_client as client  # noqa: E402
+from core.archiver import archive_day, archive_index  # noqa: E402
 from core.conditions import evaluate, is_excluded, num  # noqa: E402
 from core.data_store import (  # noqa: E402
     derive_15min, main_path, derived_path, merge_rows,
@@ -250,12 +251,12 @@ def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=False).stdout.strip()
 
 
-def main() -> None:
-    now = resolve_now()
-    tick = now.strftime("%H:%M")
-    if tick not in TICKS_50 and not os.environ.get("FORCE", ""):
-        print(f"[scan] {tick} not in 50 ticks, skip")
-        return
+def scan_tick(now: datetime) -> tuple[list[dict], str]:
+    """扫描单个时刻：抓行情→筛选→enrich→写 csvA/B/C + 15分钟表。
+
+    返回 (当日新增行, 日期文本)。不含归档/渲染/git/飞书，供单刻扫描与批量补全天
+    复用；批量脚本循环调用它，最后统一 finish()。
+    """
     stamp = now.strftime("%Y-%m-%d %H:%M")
     date_text = now.strftime("%Y-%m-%d")
     start = (now - timedelta(days=180)).strftime("%Y%m%d")
@@ -272,7 +273,7 @@ def main() -> None:
     # 候选过滤掉。此时跳过本刻并明确告警，绝不把"数据缺失"误判为"今日无信号"。
     if getattr(spot_raw, "empty", True) or "_degraded" in spot_raw.columns:
         print("[scan] 行情源降级（缺少量比/换手率/市值字段），本刻跳过，不推送")
-        return
+        return [], date_text
     spot = client.normalize_spot(spot_raw)
     bases = [make_base(row) for _, row in spot.iterrows()]
     candidates = [base for base in bases if prefilter(base)]
@@ -322,17 +323,28 @@ def main() -> None:
         write_csv(derived_path(condition), derive_15min(merged), DERIVED_FIELDS)
         all_new.extend(daily_new)
         print(f"[scan] {condition}: hits={len(new_rows)} daily_new={len(daily_new)} total={len(merged)}")
+    return all_new, date_text
 
+
+def finish(all_new: list[dict], date_text: str, stamp: str, tick: str, *, do_backfill: bool, send_card: bool = True) -> None:
+    """收尾：归档→渲染→(可选收盘)次日回填→git push→飞书。单刻与批量补录共用。"""
+    # 按日归档：把当天最终选股结果固化到 archive/<日期>/，永久留存。
+    # 每刻覆盖写同一目录，收盘后即为当天完整快照；跨天自动新建目录。
+    # 与 data/ 滚动主表分离，用户清空 data/ 不影响归档历史。
+    if not DRY_RUN:
+        archive_day(date_text)
+        archive_index()
     render_all()
     print(f"[scan] new hits={len(all_new)}")
 
     # 收盘刻（15:00）顺带回填历史行的次日表现，避免"次日收盘/策略收益/跟踪状态"
     # 永远为"—"。必须在 git 提交之前执行，让回填结果随本次扫描一起提交、部署。
-    if tick == "15:00" and not DRY_RUN:
+    if do_backfill and not DRY_RUN:
         try:
             from scripts.backfill import backfill_all
             n = backfill_all(date_text)
             print(f"[scan] backfilled next-day rows: {n}")
+            archive_day(date_text)  # 回填改了次日表现，重归档让快照包含最终结果
             render_all()  # 回填改了数据，重新生成页面
         except Exception as exc:  # noqa: BLE001
             print(f"[scan] backfill failed (non-fatal): {exc}")
@@ -345,13 +357,21 @@ def main() -> None:
         git("add", "-A")
         git("commit", "-m", f"chore: scan {stamp}")
         git("push", "origin", "HEAD")
-        print("[scan] pushed; pages.yml auto-deploy will trigger on data/** push")
+        print("[scan] pushed; pages deploy runs in the deploy job")
     else:
         print("[scan] no data changes")
-    # 不再显式 dispatch pages.yml：pages.yml 已监听 data/** 的 push 自动部署。
-    # 之前 push + dispatch 双触发会造成同一扫描两次 Pages 部署并互相 cancel。
-    if all_new:
+    if send_card and all_new:
         send_daily_card(all_new, date_text, tick)
+
+
+def main() -> None:
+    now = resolve_now()
+    tick = now.strftime("%H:%M")
+    if tick not in TICKS_50 and not os.environ.get("FORCE", ""):
+        print(f"[scan] {tick} not in 50 ticks, skip")
+        return
+    all_new, date_text = scan_tick(now)
+    finish(all_new, date_text, now.strftime("%Y-%m-%d %H:%M"), tick, do_backfill=(tick == "15:00"))
 
 
 if __name__ == "__main__":
