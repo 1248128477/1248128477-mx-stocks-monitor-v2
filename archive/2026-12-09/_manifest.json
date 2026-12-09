@@ -1,13 +1,13 @@
 {
   "date": "2026-12-09",
-  "archived_at": "2026-12-09 10:16:23",
+  "archived_at": "2026-12-09 10:21:14",
   "files": {
-    "csvA.csv": 6,
+    "csvA.csv": 7,
     "15分钟_csvA.csv": 5,
-    "csvB.csv": 12,
+    "csvB.csv": 13,
     "15分钟_csvB.csv": 14,
     "csvC.csv": 5,
     "15分钟_csvC.csv": 3
   },
-  "total_rows": 45
+  "total_rows": 47
 }
