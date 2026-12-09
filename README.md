@@ -29,11 +29,14 @@ MACD 折中版口径：`DIF>0` 且 `MACD 柱>0`；「且动能转强」额外要
 
 ```text
 config/      常量、字段、条件时刻（含分钟线回溯天数、推送等待参数）
-core/        akshare 兼容层、指标、筛选、CSV、渲染、飞书
-data/        6 份 CSV（3 主表 + 3 个 18 刻长表）
+core/        akshare 兼容层、指标、筛选、CSV、渲染、飞书、按日归档 archiver
+data/        6 份 CSV（3 主表 + 3 个 18 刻长表）—— 滚动主表，可随时清空重建
+archive/     按日归档快照（archive/YYYY-MM-DD/ 下 6 CSV + _manifest.json）—— 永久留存，清空 data 不影响
+backup/      empty_csv/ 空表备份 + snapshots/ 带时间戳快照
 web/         6 个静态页面
-scripts/     扫描 run_scan / 补推 send_feishu / 次日回填 backfill / 样例生成 gen_samples / 重建页面 build_pages
-.github/     workflow_dispatch 工作流
+scripts/     run_scan 单刻扫描 / batch_scan 一键补全天 / send_feishu 补推 /
+             backfill 次日回填 / reset_csv 清空归档 / gen_samples / build_pages
+.github/     workflow_dispatch 工作流（monitor 扫描 / batch 补全天 / feishu 15分卡 / pages 兜底）
 ```
 
 ## 关键口径与修复说明
@@ -71,7 +74,7 @@ scripts/     扫描 run_scan / 补推 send_feishu / 次日回填 backfill / 样�
 
 ## cron-job.org 配置（唯一外部定时源）
 
-时区必须选择 **Asia/Shanghai**。GitHub 原生 `schedule` 已全部停用；`web/`、`data/` 或 Pages 工作流推送到 `main` 时会自动重新部署站点。
+时区必须选择 **Asia/Shanghai**。GitHub 原生 `schedule` 已全部停用，唯一触发源是 cron-job.org 的 POST。注意：**GITHUB_TOKEN 的 push 不会触发其他 workflow**（GitHub 防循环机制），所以页面部署已合并进 `monitor.yml` 的 deploy job，扫描后直接部署，不再依赖 push 触发 `pages.yml`。
 
 两个任务都向 GitHub REST API 发 POST：
 
@@ -92,6 +95,32 @@ Body:
 | 15 分钟推送 | `feishu.yml`  | `2,17,32,47 9-15 * * 1-5` | 刻后 2 分钟，脚本用 18 刻守卫     |
 
 `PAT` 需要仓库 Actions 写权限。推送顺序为：**当日新增卡片**（抓取后即时）→ **15 分钟卡片**（刻后 2 分钟）。两者都是 A/B/C 合并、一行一个、空分组不写；无内容都不推。
+
+## 按日归档（历史永久留存）
+
+每次扫描写完 CSV 后，自动把当天结果固化到 `archive/YYYY-MM-DD/`，含 6 个 CSV（csvA/B/C + 15分钟_csvA/B/C）和一个 `_manifest.json`（归档时刻、各文件行数）。同一天多刻扫描覆盖写同一目录，收盘后即为当天完整快照；跨天自动新建目录。
+
+- **与 `data/` 完全分离**：清空 `data/*.csv` 不影响归档，历史永久可查，适合长期回测。
+- 归档 CSV 会随站点一起部署到 Pages 的 `archive/` 路径，可在网页下载。
+- `archive/README.md` 是归档索引，每次扫描自动更新。
+
+## 一键补全天（batch.yml）
+
+错过盘中若干刻后，手动触发「一键补全天数据」workflow，在一个 run 内串行扫描 50 刻，重建当天主表 + 18 刻派生表 + 归档，最后统一提交、部署、推送一次汇总卡片。输入参数：
+
+| 输入 | 说明 |
+| --- | --- |
+| `batch_date` | 补哪天（`2026-12-08`），留空=今天 |
+| `batch_start` / `batch_end` | 时刻范围，留空=全天 09:30–15:00（可只补某段，如 `10:00`–`11:30`） |
+| `batch_no_push` | 勾选则只补数据、不发飞书汇总卡片 |
+
+- 脚本：`scripts/batch_scan.py`；复用 `run_scan.scan_tick()` 与 `finish()`，逻辑与单刻扫描一致。
+- 补全天约 50 次妙想粗筛请求 + 逐只票 enrich（有缓存），API 用量远低于封禁阈值；建议非高峰手动运行。
+- 分钟线用跨多日历史 + 截止该刻计算，批量补的是"该刻时点"；盘中真实 MACD 仍以对应刻实时扫描最准。
+
+## 清空与回滚
+
+`scripts/reset_csv.py` 一键清空 `data/`（默认先存带时间戳快照到 `backup/snapshots/`），支持 `--restore <目录>` 回滚。`backup/empty_csv/` 是 6 份仅表头的空表，可直接覆盖。详见「修复说明.md」。
 
 ## 本地验证
 
