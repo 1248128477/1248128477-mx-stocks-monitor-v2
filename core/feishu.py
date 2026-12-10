@@ -76,7 +76,7 @@ def format_line_plain(row: dict) -> str:
     return f"{name}~{pct}"
 
 
-def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, template: str = "blue", with_header: bool = True, plain: bool = False) -> dict | None:
+def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, template: str = "blue", with_header: bool = True, plain: bool = False, group_time: str = "") -> dict | None:
     if not rows:
         return None
     grouped: dict[str, list[dict]] = {"A": [], "B": [], "C": []}
@@ -85,12 +85,13 @@ def build_abc_card(title: str, rows: list[dict], note: str, button_url: str, tem
         if cond in grouped:
             grouped[cond].append(row)
     line_fn = format_line_plain if plain else format_line
+    # 分组标题带时刻：A 09:35 / B 09:35 / C 09:35（用户要求）。
     chunks: list[str] = []
     for cond in ("A", "B", "C"):
         group = grouped[cond]
         if not group:
             continue
-        chunks.append(cond)
+        chunks.append(f"{cond} {group_time}".strip())
         for row in group[:MAX_ITEMS_PER_CARD]:
             chunks.append(line_fn(row))
         if len(group) > MAX_ITEMS_PER_CARD:
@@ -130,6 +131,7 @@ def send_daily_card(rows: list[dict], date_text: str, time_text: str) -> bool:
         SITE_URL,
         "red",
         plain=True,  # 5 分钟卡片内容：名称~涨幅，一行一个
+        group_time=time_text,  # 分组标题带时刻：A 09:35 / B 09:35 / C 09:35
     )
     return send_card(card) if card else False
 
@@ -143,5 +145,6 @@ def send_15min_card(rows: list[dict], slot: str) -> bool:
         SITE_URL + "indexA15.html",
         "blue",
         with_header=False,
+        group_time=slot,  # 分组标题带时刻：A 09:30 / B 09:30 / C 09:30
     )
     return send_card(card) if card else False
