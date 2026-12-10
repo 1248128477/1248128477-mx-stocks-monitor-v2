@@ -16,6 +16,17 @@ import requests
 
 from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL
 
+# 全局 Session：复用 TCP 连接（Keep-Alive），批量请求时省去反复握手；配正常 UA。
+# requests 的 Session 本身线程安全用于只读 GET 的场景在实践中可用；这里每个线程
+# 只用 headers 不同的 GET，不共享可变状态。
+_SESSION = requests.Session()
+_SESSION.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+
+
+def _http_get(url: str, **kwargs):
+    """统一走全局 Session，带浏览器 UA；调用方仍可覆盖 headers。"""
+    return _SESSION.get(url, **kwargs)
+
 
 def _first_callable(*names):
     for name in names:
@@ -72,7 +83,7 @@ def _spot_em_direct() -> pd.DataFrame | None:
             # 东财偶发 502/空响应：单页重试 3 次，仍失败则跳过该页，不让整批前功尽弃。
             for attempt in range(3):
                 try:
-                    resp = requests.get(
+                    resp = _http_get(
                         f"https://{host}/api/qt/clist/get",
                         params={
                             "pn": pn, "pz": 100, "po": 1, "np": 1,
@@ -119,7 +130,7 @@ def _daily_sina_direct(code: str, start_date: str, end_date: str) -> pd.DataFram
     data = None
     for attempt in range(3):
         try:
-            resp = requests.get(
+            resp = _http_get(
                 "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData",
                 params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": 320},
                 headers={"User-Agent": "Mozilla/5.0"},
@@ -166,7 +177,7 @@ def _spot_sina_full() -> pd.DataFrame | None:
         got = None
         for attempt in range(3):
             try:
-                resp = requests.get(
+                resp = _http_get(
                     url,
                     params={"page": page, "num": 80, "sort": "changepercent",
                             "asc": 0, "node": "hs_a"},
@@ -231,7 +242,7 @@ def _patch_ratio_tencent(df: pd.DataFrame) -> pd.DataFrame:
     for i in range(0, len(syms), batch):
         chunk = syms[i:i + batch]
         try:
-            resp = requests.get(
+            resp = _http_get(
                 "https://qt.gtimg.cn/q=" + ",".join(chunk),
                 headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
             )
@@ -325,7 +336,7 @@ def _tencent_enrich_candidates(df: pd.DataFrame) -> pd.DataFrame:
     for i in range(0, len(syms), batch):
         chunk = syms[i:i + batch]
         try:
-            resp = requests.get(
+            resp = _http_get(
                 "https://qt.gtimg.cn/q=" + ",".join(chunk),
                 headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
             )
@@ -555,8 +566,8 @@ def fetch_daily(code: str, start_date: str, end_date: str) -> pd.DataFrame | Non
     return None
 
 
-# 新浪分钟线返回英文小写列名；映射成 run_scan.enrich 能识别的中文列名。
-_SINA_MIN_COLS = {
+# 分钟线（腾讯/新浪）统一返回英文小写列名；映射成 run_scan.enrich 能识别的中文列名。
+_MIN_COLS = {
     "day": "时间",
     "open": "开盘",
     "high": "最高",
@@ -567,14 +578,15 @@ _SINA_MIN_COLS = {
 }
 
 
-def _normalize_min_sina(df: pd.DataFrame, end: str) -> pd.DataFrame | None:
-    """把新浪分钟线规整为下游统一口径：中文列名 + 补涨跌幅 + 按当前刻截断。"""
+def _normalize_min(df: pd.DataFrame, end: str) -> pd.DataFrame | None:
+    """把分钟线规整为下游统一口径：中文列名 + 补涨跌幅 + 按当前刻截断。
+    腾讯与新浪的英文列名一致，共用此归一化；end 为 'YYYY-MM-DD HH:MM:SS'。"""
     out = df.rename(
-        columns={k: v for k, v in _SINA_MIN_COLS.items() if k in df.columns}
+        columns={k: v for k, v in _MIN_COLS.items() if k in df.columns}
     ).copy()
     if "收盘" not in out.columns:
         return None
-    # 新浪不返回涨跌幅列；用相邻收盘价变化率补上，供 5/15 分钟涨跌幅字段使用。
+    # 数据源不强制返回涨跌幅列；用相邻收盘价变化率补上，供 5/15 分钟涨跌幅字段使用。
     close = pd.to_numeric(out["收盘"], errors="coerce")
     out["涨跌幅"] = (close.pct_change() * 100).round(4)
     # 只保留到当前刻为止的数据，避免 DRY_RUN 回放历史时刻时用到未来 K 线。
@@ -585,6 +597,61 @@ def _normalize_min_sina(df: pd.DataFrame, end: str) -> pd.DataFrame | None:
         except Exception:  # noqa: BLE001
             pass
     return out
+
+
+# 腾讯分钟线（web.ifzq.gtimg.cn 会 301 跳到无法解析的 web3 子域，必须用裸域
+# ifzq.gtimg.cn）。mkline 一次返回 320 根跨日分钟线，天然够 macd() 的 30 根门槛。
+# 关键：腾讯字段顺序是 [时间, 开, 收, 高, 低, 量, {}, 涨幅] —— 与新浪的
+# [时间, 开, 高, 低, 收, 量] 不同！收=idx2、高=idx3、低=idx4；映射错会让
+# MACD/收盘价全错。已用 320 根与新新浪同刻收盘价逐根交叉比对（完全一致）验证。
+_MKLINE_HOST = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
+
+
+def _min_tencent_direct(code: str, period: str) -> pd.DataFrame | None:
+    """腾讯 mkline 分钟线直连，返回英文列 day/open/high/low/close/volume，
+    供 _normalize_min 统一归一化（复用按当前刻截断 + 补涨跌幅逻辑）。"""
+    symbol = f"{market_of(code)}{code}"
+    p = "m" + str(period)  # 5 -> m5, 15 -> m15
+    data = None
+    for attempt in range(3):
+        try:
+            resp = _http_get(
+                _MKLINE_HOST,
+                params={"param": f"{symbol},{p},,320"},
+                timeout=12,
+                allow_redirects=False,  # 裸域直接 200；跟随重定向反而跳到坏掉的 web3
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"mkline HTTP {resp.status_code}")
+            payload = resp.json()
+            if payload.get("code") != 0:
+                raise RuntimeError(f"mkline code={payload.get('code')}")
+            node = payload.get("data", {}).get(symbol, {}) or {}
+            data = node.get(p) or []
+            if data:
+                break
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 2:
+                print(f"[akshare] tencent min {code}/{period} failed: {type(exc).__name__}")
+            time.sleep(1)
+    if not data:
+        return None
+    try:
+        rows = []
+        for a in data:
+            # a = [时间, 开, 收, 高, 低, 量, {}, 涨幅]
+            day = pd.to_datetime(str(a[0]), format="%Y%m%d%H%M")
+            rows.append({
+                "day": day,
+                "open": float(a[1]), "close": float(a[2]),
+                "high": float(a[3]), "low": float(a[4]),
+                "volume": float(a[5]) if len(a) > 5 else 0.0,
+            })
+        df = pd.DataFrame(rows)
+        return df if not df.empty else None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[akshare] tencent min parse {code}/{period} failed: {type(exc).__name__}")
+        return None
 
 
 def _min_sina_direct(code: str, period: str) -> pd.DataFrame | None:
@@ -599,10 +666,9 @@ def _min_sina_direct(code: str, period: str) -> pd.DataFrame | None:
     data = None
     for attempt in range(3):
         try:
-            resp = requests.get(
+            resp = _http_get(
                 "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData",
                 params={"symbol": symbol, "scale": str(period), "ma": "no", "datalen": 320},
-                headers={"User-Agent": "Mozilla/5.0"},
                 timeout=20,
             )
             text = resp.text
@@ -629,33 +695,43 @@ def _min_sina_direct(code: str, period: str) -> pd.DataFrame | None:
 
 @retry_on_rate_limit()
 def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | None:
-    """分钟线主源走新浪直连，akshare 封装仅作兜底。
+    """分钟线主源走腾讯 mkline（裸域），新浪直连兜底，akshare 封装再兜底。
 
-    start 参数仅为兼容旧调用签名而保留——新浪接口一次返回数百根跨日分钟线，
-    无需指定起始日；用 end 截断到当前刻即可。
+    腾讯 mkline 一次返回 320 根跨日分钟线、裸域常年稳定、JSON 干净，比新浪
+    getKLineData 更快更稳（新浪偶发返回畸形 JSON）。两者字段顺序不同，已在
+    _min_tencent_direct 里各自映射正确，共用 _normalize_min 归一化。
+    start 参数仅为兼容旧调用签名而保留——用 end 截断到当前刻即可。
     """
     # key 必须包含 end（当前刻），否则 50 刻之间会复用同一份缓存，拿到的始终是
     # 第一刻的陈旧快照，导致每刻的 5/15 分钟 MACD 与收盘价完全相同。
-    key = f"min_sina_{period}_{code}_{end}"
+    key = f"min_{period}_{code}_{end}"
     cached = read_cache(key, MIN_CACHE_TTL)
     if cached is not None:
         return cached.copy()
 
-    # 主源：直连新浪（不依赖 akshare 函数是否存在）。
-    df = _min_sina_direct(code, period)
+    # 主源：腾讯 mkline（裸域 ifzq.gtimg.cn，320 根，快且稳）。
+    df = _min_tencent_direct(code, period)
     if df is not None and not df.empty:
-        out = _normalize_min_sina(df, end)
+        out = _normalize_min(df, end)
         if out is not None and not out.empty:
             write_cache(key, out)
             return out
 
-    # 兜底：akshare 封装（仅当个别环境仍保留 stock_zh_a_minute 时生效）。
+    # 兜底 1：新浪直连 getKLineData（腾讯挂了或畸形时）。
+    df = _min_sina_direct(code, period)
+    if df is not None and not df.empty:
+        out = _normalize_min(df, end)
+        if out is not None and not out.empty:
+            write_cache(key, out)
+            return out
+
+    # 兜底 2：akshare 封装（仅当个别环境仍保留 stock_zh_a_minute 时生效）。
     if HIST_MIN_SINA is not None:
         try:
             df = HIST_MIN_SINA(symbol=f"{market_of(code)}{code}", period=period, adjust="")
             if df is None or df.empty:
                 return None
-            out = _normalize_min_sina(df, end)
+            out = _normalize_min(df, end)
             if out is not None and not out.empty:
                 write_cache(key, out)
                 return out
