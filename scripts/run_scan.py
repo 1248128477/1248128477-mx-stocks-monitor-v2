@@ -282,7 +282,10 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
     # 并发 enrich：单只票要取日线/5分/15分/筹码/资金流/财报等 6 类数据，含失败重试，
     # 串行 101 只需 20+ 分钟，5 分钟定时根本跑不完（上一轮没结束下一轮就排队）。
     # 各线程处理不同 code，缓存按 code 分文件、requests 无状态，可安全并发。
-    workers = max(1, min(24, int(os.environ.get("SCAN_WORKERS", "10"))))
+    # 并发上限收紧：线程过多 + numpy BLAS 内部多线程叠加，曾在 Actions 触发
+    # Segmentation fault（exit 139）。分钟线切腾讯后单只更快，6 线程足够跑完，
+    # 更稳。需要时可用 SCAN_WORKERS 环境变量覆盖（上限 12）。
+    workers = max(1, min(12, int(os.environ.get("SCAN_WORKERS", "6"))))
     print(f"[scan] enrich workers={workers}")
     new_by_condition: dict[str, list[dict]] = {"A": [], "B": [], "C": []}
     done = 0
@@ -364,8 +367,48 @@ def finish(all_new: list[dict], date_text: str, stamp: str, tick: str, *, do_bac
         send_daily_card(all_new, date_text, tick)
 
 
+def close_day(now: datetime) -> None:
+    """收盘保险丝：独立补做 15:00 收尾，防 15:00 扫描轮被 concurrency 取消。
+
+    由 close.yml 在 15:30（北京时间）触发，与 5 分钟扫描用不同 concurrency group。
+    做两件事（幂等，重复跑不产生脏数据）：
+      1) 若当天 15:00 最终时点尚未写入 CSV，补扫一次 15:00（补上最后时点的命中）；
+      2) 无论 1) 是否执行，都跑一次次日回填——回填只依赖"入选日<今天"的行，
+         与 15:00 扫描是否成功无关，因此能把被取消那轮的回填稳稳补上。
+    最后统一归档→渲染→git push（由 close.yml 的 deploy job 部署）。
+    """
+    date_text = now.strftime("%Y-%m-%d")
+    print(f"[close] start {date_text}")
+    all_new: list[dict] = []
+
+    # 1) 补扫 15:00：检查任一份主表是否已有当天的 15:00 时点。
+    need_scan = False
+    for condition in ("A", "B", "C"):
+        for row in read_csv(main_path(condition)):
+            if str(row.get("记录日期", ""))[:10] == date_text and "15:00" in str(row.get("入选时点明细", "")):
+                break
+        else:
+            continue
+        break
+    else:
+        need_scan = True
+    if need_scan:
+        close_now = datetime.strptime(f"{date_text} 15:00", "%Y-%m-%d %H:%M").replace(tzinfo=CST)
+        print(f"[close] 15:00 tick missing, rescanning")
+        all_new, _ = scan_tick(close_now)
+    else:
+        print(f"[close] 15:00 tick already present, skip rescan")
+
+    # 2) 统一收尾（含次日回填）。回填幂等：已完成的行会被跳过。
+    finish(all_new, date_text, f"{date_text} 15:30", "15:30", do_backfill=True)
+
+
 def main() -> None:
     now = resolve_now()
+    # 收盘保险丝模式：只补收尾，不进 50 刻白名单守卫。
+    if os.environ.get("CLOSE_DAY", "").lower() in {"1", "true", "yes"}:
+        close_day(now)
+        return
     tick = now.strftime("%H:%M")
     if tick not in TICKS_50 and not os.environ.get("FORCE", ""):
         print(f"[scan] {tick} not in 50 ticks, skip")
