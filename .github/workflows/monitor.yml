@@ -90,6 +90,9 @@ jobs:
       - name: Prepare site
         if: ${{ success() && github.event.inputs.test_push != 'true' }}
         run: |
+          # 兜底：从 CSV 重新渲染一遍页面，确保部署的 web/*.html 一定来自最新 CSV
+          # （防某条补数据路径漏调 render_all 导致页面与 CSV 不一致）。
+          python scripts/build_pages.py
           mkdir -p _site
           cp web/*.html _site/
           cp data/*.csv _site/

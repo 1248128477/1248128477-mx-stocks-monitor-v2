@@ -66,6 +66,8 @@ jobs:
       - name: Prepare site
         if: ${{ success() }}
         run: |
+          # 兜底：从 CSV 重新渲染，确保页面反映刚补的收尾数据。
+          python scripts/build_pages.py
           mkdir -p _site
           cp web/*.html _site/
           cp data/*.csv _site/

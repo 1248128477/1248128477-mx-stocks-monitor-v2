@@ -22,6 +22,8 @@ jobs:
 
       - name: Prepare site
         run: |
+          # 手动兜底部署：从当前 CSV 重新渲染页面，确保页面与 CSV 一致。
+          python scripts/build_pages.py
           mkdir -p _site
           cp web/*.html _site/
           cp data/*.csv _site/
