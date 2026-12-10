@@ -161,3 +161,146 @@ python scripts/build_pages.py
 
 `DRY_RUN=1` 只写本地 CSV/页面，不 push、不触发部署、不推飞书。
 
+## 飞牛 NAS 本地部署（小白版）
+
+### 先准备什么
+
+1. 飞牛系统已装好。
+2. 在飞牛「应用中心」安装 **Docker**。
+3. 准备好飞书机器人的 `webhook` 和 `secret`。
+4. 下载我打包好的 `monitor-fnos.zip`。
+
+### 第 1 步：上传项目
+
+在飞牛「文件管理」里新建文件夹：
+
+```text
+/vol1/1000/monitor
+```
+
+如果你的存储池路径不同，就放到你自己的存储池下，记住这个路径。
+
+把 `monitor-fnos.zip` 上传到这个文件夹，然后**解压到当前文件夹**。解压后，你应该能看到：
+
+```text
+docker-compose.yml
+Dockerfile
+.env.example
+scripts/
+web/
+data/
+```
+
+### 第 2 步：填飞书密钥
+
+在文件管理里把 `.env.example` 复制一份，重命名为：
+
+```text
+.env
+```
+
+用文本编辑器打开 `.env`，填入：
+
+```env
+LOCAL_MODE=1
+FEISHU_WEBHOOK=你的飞书webhook
+FEISHU_SECRET=你的飞书签名密钥
+```
+
+保存。不要填到 `.env.example` 里。
+
+### 第 3 步：开启 SSH 并启动网页
+
+飞牛「设置 → 终端/SSH」开启 SSH。
+
+在 Windows 上打开 PowerShell，输入：
+
+```bash
+ssh admin@你的飞牛IP
+```
+
+输入飞牛密码登录后，执行：
+
+```bash
+cd /vol1/1000/monitor
+docker compose up -d web
+```
+
+然后浏览器打开：
+
+```text
+http://你的飞牛IP:8080
+```
+
+能打开页面就说明网页服务好了。
+
+### 第 4 步：手动测试一次
+
+继续在 SSH 里执行：
+
+```bash
+cd /vol1/1000/monitor
+docker compose run --rm -e DRY_RUN=1 -e FORCE=1 -e SCAN_NOW="2026-12-07 15:00" scanner python scripts/run_scan.py
+```
+
+这条只是测试，不推飞书。确认日志没报错后，再测试推送：
+
+```bash
+docker compose run --rm -e PUSH_NOW="2026-12-07 15:32" scanner python scripts/send_feishu.py
+```
+
+### 第 5 步：设置定时
+
+在飞牛「设置 → 计划任务」里新建两个任务。
+
+**任务 1：5 分钟扫描**
+
+ cron：
+
+```text
+*/5 9-15 * * 1-5
+```
+
+命令：
+
+```bash
+cd /vol1/1000/monitor && docker compose run --rm scanner python scripts/run_scan.py >> logs/scan.log 2>&1
+```
+
+**任务 2：15 分钟推送**
+
+ cron：
+
+```text
+2,17,32,47 9-15 * * 1-5
+```
+
+命令：
+
+```bash
+cd /vol1/1000/monitor && docker compose run --rm scanner python scripts/send_feishu.py >> logs/push.log 2>&1
+```
+
+时区选 `Asia/Shanghai`。脚本内部已有 50 刻和 18 刻守卫，所以不会误跑。
+
+### 第 6 步：外网访问
+
+局域网用：
+
+```text
+http://飞牛IP:8080
+```
+
+外网用飞牛自带的远程访问 / DDNS / 反向代理，并建议套 HTTPS。
+
+### 本地模式和 GitHub 的区别
+
+`LOCAL_MODE=1` 时：
+
+- 不再 `git push`
+- 不再触发 GitHub Pages
+- 仍然推飞书
+- 页面由飞牛上的 Nginx 提供
+
+GitHub 仓库仍可作为代码备份；cron-job.org 和 GitHub Actions 可以停掉。
+

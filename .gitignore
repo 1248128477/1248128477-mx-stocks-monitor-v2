@@ -3,3 +3,5 @@ __pycache__/
 cache/
 .DS_Store
 .venv/
+.env
+logs/*.log

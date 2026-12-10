@@ -26,6 +26,7 @@ from core.indicators import limit_up_count, macd, moving_average  # noqa: E402
 from core.renderer import render_all  # noqa: E402
 
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in {"1", "true", "yes"}
+LOCAL_MODE = os.environ.get("LOCAL_MODE", "").lower() in {"1", "true", "yes"}
 
 
 def field(row: dict, *names: str, default=""):
@@ -356,13 +357,17 @@ def finish(all_new: list[dict], date_text: str, stamp: str, tick: str, *, do_bac
         print("[scan] dry run, skip git/pages/feishu")
         return
 
-    if git("status", "--porcelain"):
-        git("add", "-A")
-        git("commit", "-m", f"chore: scan {stamp}")
-        git("push", "origin", "HEAD")
-        print("[scan] pushed; pages deploy runs in the deploy job")
+    if LOCAL_MODE:
+        print("[scan] local mode, skip git/pages; keep feishu")
     else:
-        print("[scan] no data changes")
+        if git("status", "--porcelain"):
+            git("add", "-A")
+            git("commit", "-m", f"chore: scan {stamp}")
+            git("push", "origin", "HEAD")
+            print("[scan] pushed; pages deploy runs in the deploy job")
+        else:
+            print("[scan] no data changes")
+
     if send_card and all_new:
         send_daily_card(all_new, date_text, tick)
 
