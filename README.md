@@ -101,7 +101,9 @@ Body:
 | 15 分钟推送 | `feishu.yml`  | `2,17,32,47 9-15 * * 1-5` | 刻后 2 分钟，脚本用 18 刻守卫     |
 | 收盘收尾    | `close.yml`   | `30 7 * * 1-5`（UTC=北京15:30） | 保险丝：补 15:00 最终时点 + 次日回填，独立 group |
 
-`PAT` 需要仓库 Actions 写权限。推送顺序为：**当日新增卡片**（抓取后即时）→ **15 分钟卡片**（刻后 2 分钟）。两者都是 A/B/C 合并、一行一个、空分组不写；无内容都不推。
+`PAT` 需要仓库 Actions 写权限。推送顺序为：**当日新增卡片**（抓取后即时）→ **15 分钟卡片**（刻后 2 分钟）。两者都是 A/B/C 合并、一行一个、空分组不写；无内容都不推。卡片正文的分组标题带时刻（`A 09:35` / `B 09:35` / `C 09:35`，15 分钟卡片用整刻如 `09:30`）；5 分钟卡片行是「名称~涨幅」，15 分钟卡片行是「名称 ~ 代码 ~ 涨幅」，15 分钟卡片无标题。
+
+**CSV 相关功能位置**：读写/合并/派生都在 `core/data_store.py`（`read_csv`/`write_csv`/`merge_rows` 累积入选时点/`derive_15min` 生成 18 刻表）；字段清单在 `config/settings.py`（`MAIN_FIELDS`/`DERIVED_FIELDS`）；写库入口是 `scripts/run_scan.py` 的 `scan_tick()`，批量补录是 `scripts/batch_scan.py`，次日回填是 `scripts/backfill.py`；页面从 CSV 渲染在 `core/renderer.py` 的 `render_all()`（手动可用 `python scripts/build_pages.py` 重建）。四个部署 workflow 的 Prepare site 都会先 `build_pages.py` 从 CSV 重建页面，确保页面与 CSV 一致——若补数据后页面没更新，多半是 Pages 部署延迟或浏览器缓存，可手动触发 `pages.yml` 重建部署并强刷。
 
 **收盘收尾保险丝**：15:00 是当天最关键一刻（写最终收盘快照 + 触发次日回填），此前若单轮超时，下一刻的触发会把它 cancel 掉导致当天收盘数据缺失。现在两层保护：① `monitor.yml` 的 `concurrency.cancel-in-progress` 改为 `false`，15:00 轮一旦开始绝不被取消（配 `timeout-minutes: 10` 防卡死占位）；② 新增 `close.yml` 在 15:30 用独立 group 再补一次收尾（缺 15:00 时点则补扫、次日回填幂等），即使 15:00 那轮意外挂了也能补上。`close.yml` 同时支持 GitHub 原生 `schedule` 和 cron-job.org `workflow_dispatch`（可传 `close_date` 补指定日期）。
 
