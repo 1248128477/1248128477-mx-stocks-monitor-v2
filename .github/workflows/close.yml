@@ -1,0 +1,93 @@
+name: 收盘收尾（回填+归档，防15:00被取消）
+
+# 保险丝：15:30（北京时间）独立补做一次收盘收尾，防止 15:00 扫描轮被
+# concurrency 取消后，当天收盘快照 + 次日回填缺失。
+# 与 5 分钟扫描用不同的 concurrency group，互不阻塞、互不取消。
+# 两种触发方式都支持：GitHub 原生 schedule，或 cron-job.org POST workflow_dispatch。
+on:
+  schedule:
+    # GitHub cron 用 UTC；北京时间 15:30 = UTC 07:30。
+    - cron: '30 7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      close_date:
+        description: '补做日期（北京时间），如 2026-12-10，留空=今天'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: monitor-close
+  # 收盘收尾只有一轮，不取消；与扫描组 monitor 完全独立。
+  cancel-in-progress: false
+
+jobs:
+  close:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -q
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Close day (backfill + archive + commit)
+        env:
+          CLOSE_DAY: '1'
+          # 指定日期时用 SCAN_NOW 传入（close_day 走 resolve_now）。
+          SCAN_NOW: ${{ github.event.inputs.close_date && format('{0} 15:30', github.event.inputs.close_date) || '' }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          EM_API_KEY: ${{ secrets.EM_API_KEY }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
+        run: python scripts/run_scan.py
+
+      - name: Prepare site
+        if: ${{ success() }}
+        run: |
+          mkdir -p _site
+          cp web/*.html _site/
+          cp data/*.csv _site/
+          cp web/indexA.html _site/index.html
+          if [ -d archive ]; then mkdir -p _site/archive; cp -r archive/* _site/archive/; fi
+
+      - name: Upload pages artifact
+        if: ${{ success() }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: close
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

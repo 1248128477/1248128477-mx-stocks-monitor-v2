@@ -25,8 +25,10 @@ permissions:
 
 concurrency:
   group: monitor
-  # 上一轮没跑完时取消排队中的旧 run，避免堆积。妙想模式单轮很快，正常不会触发取消。
-  cancel-in-progress: true
+  # 不再取消进行中的 run：15:00 收盘刻一旦开始，绝不能被 15:05 那轮取消
+  # （被取消会导致当天收盘快照 + 次日回填缺失）。切腾讯后单轮约 40 秒，
+  # 正常不会堆积；万一某轮卡住，由 job 的 timeout-minutes 兜底终止，不会永久占位。
+  cancel-in-progress: false
 
 jobs:
   # 扫描 job：抓数据、写 CSV、渲染页面、git push、发飞书，最后上传页面 artifact。
@@ -34,6 +36,8 @@ jobs:
   # （本次 #87 报错 No artifacts named "github-pages" were found）。
   scan:
     runs-on: ubuntu-latest
+    # 卡死兜底：单轮正常约 40 秒，10 分钟还没结束必定异常，强杀释放 concurrency 槽位。
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,6 +76,14 @@ jobs:
           # 妙想选股 API Key（仓库 Settings → Secrets → Actions 新建 EM_API_KEY）。
           # 未配置时脚本自动回退到新浪全量源，不影响运行。
           EM_API_KEY: ${{ secrets.EM_API_KEY }}
+          # 稳定性：强制 numpy/pandas BLAS 单线程，避免与业务线程池叠加触发
+          # Segmentation fault（exit 139）。多个库都认这些变量，统一设为 1。
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
         run: python scripts/run_scan.py
 
       # 用本地刚生成的最新文件准备站点，再上传为 artifact 给 deploy job 消费。

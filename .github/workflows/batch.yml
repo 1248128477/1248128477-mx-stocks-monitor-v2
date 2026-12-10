@@ -63,6 +63,13 @@ jobs:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
           EM_API_KEY: ${{ secrets.EM_API_KEY }}
+          # BLAS 单线程，避免与业务线程池叠加触发 Segmentation fault。
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+          TZ: Asia/Shanghai
+          PYTHONIOENCODING: utf-8
         run: python scripts/batch_scan.py
 
       - name: Prepare site
