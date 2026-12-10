@@ -1,5 +1,6 @@
 """Central constants for the stock monitor project."""
 
+import os
 from datetime import timedelta, timezone
 from pathlib import Path
 
@@ -11,14 +12,29 @@ CACHE_DIR = ROOT / "cache"
 CST = timezone(timedelta(hours=8))
 SITE_URL = "https://1248128477.github.io/monitor/"
 
-TICKS_50 = [
-    *[f"09:{m:02d}" for m in range(30, 60, 5)],
-    *[f"10:{m:02d}" for m in range(0, 60, 5)],
-    *[f"11:{m:02d}" for m in range(0, 31, 5)],
-    *[f"13:{m:02d}" for m in range(0, 60, 5)],
-    *[f"14:{m:02d}" for m in range(0, 60, 5)],
-    "15:00",
-]
+# 抓取间隔（分钟）：默认 2 分钟一刻（在实时性与稳定性之间折中），可用环境变量
+# TICK_MINUTES 覆盖（1/2/3/5…）。5 分钟是历史默认值，1 分钟最贴近手机但对单轮
+# 耗时要求苛刻（需 <60s）；2 分钟间隔 120s、缓存 TTL 110s，余量更足不易堆积失败。
+TICK_MINUTES = max(1, min(30, int(os.environ.get("TICK_MINUTES", "2"))))
+
+
+def _build_ticks(step: int) -> list[str]:
+    """按 step 分钟生成交易日刻表：09:30–11:30、13:00–15:00（含 15:00）。"""
+    ticks = [
+        *[f"09:{m:02d}" for m in range(30, 60, step)],
+        *[f"10:{m:02d}" for m in range(0, 60, step)],
+        *[f"11:{m:02d}" for m in range(0, 31, step)],
+        *[f"13:{m:02d}" for m in range(0, 60, step)],
+        *[f"14:{m:02d}" for m in range(0, 60, step)],
+        "15:00",
+    ]
+    # 去重并保序（step=1 时 11:30 / 15:00 可能与 range 末尾重叠）。
+    return list(dict.fromkeys(ticks))
+
+
+TICKS = _build_ticks(TICK_MINUTES)
+# 兼容旧名：其余代码引用 TICKS_50，实际含义已由 TICK_MINUTES 决定。
+TICKS_50 = TICKS
 
 SLOTS_18 = [
     "09:30", "09:45", "10:00", "10:15", "10:30", "10:45",
@@ -74,10 +90,14 @@ MAX_ITEMS_PER_CARD = 30
 PAGE_SIZE = 100
 
 # 分钟线回溯天数：A 股单日只有 16 根 15 分钟 K 线，不足 macd() 所需 30 根。
-# 取多日历史分钟线后再计算 MACD，保证 5/15 分钟指标在 50 刻都有值。
+# 取多日历史分钟线后再计算 MACD，保证 5/15 分钟指标在每一刻都有值。
 MIN_HISTORY_DAYS = 12
-# 分钟线缓存 TTL（秒）：同一刻内复用，跨刻重新拉取，避免拿到上一刻的陈旧值。
-MIN_CACHE_TTL = 300
+# 分钟线缓存 TTL（秒）：缓存 key 已含当前刻 end，TTL 只要小于刻间隔即可；
+# 默认 2 分钟一刻时设 110 秒，保证跨刻一定重新拉取，绝不复用上一刻的陈旧值。
+MIN_CACHE_TTL = max(10, TICK_MINUTES * 60 - 10)
+# 行情快照缓存 TTL（秒）：同理必须小于刻间隔，否则会连续多刻
+# 复用同一份快照，形成"假加密"（页面时刻在变、价格却不动）。
+SPOT_CACHE_TTL = max(10, TICK_MINUTES * 60 - 10)
 # 行情缓存过期后仍允许降级使用的最长秒数（东财 push2 限流时兜底）。
 SPOT_STALE_TTL = 7200
 # 15 分钟卡片推送前等待 CSV 就绪的轮询参数。
@@ -103,5 +123,5 @@ CONDITIONS_TEXT = {
     ),
 }
 COMMON_EXCLUDE = "三套条件均排除：科创板 / 创业板 / 北证 / ST / 退市股"
-# 浏览器端自动刷新间隔（秒），与 TICKS_50 的 5 分钟一刻保持一致。
-PAGE_REFRESH_SECONDS = 300
+# 浏览器端自动刷新间隔（秒），与抓取刻间隔保持一致。
+PAGE_REFRESH_SECONDS = TICK_MINUTES * 60

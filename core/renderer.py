@@ -9,7 +9,7 @@ from pathlib import Path
 
 from config.settings import (
     COMMON_EXCLUDE, CONDITIONS_TEXT, CST, DATA_DIR, NAV_ITEMS, PAGES,
-    PAGE_REFRESH_SECONDS, PAGE_SIZE, TICKS_50, WEB_DIR,
+    PAGE_REFRESH_SECONDS, PAGE_SIZE, TICK_MINUTES, TICKS_50, WEB_DIR,
 )
 from core.data_store import read_csv
 
@@ -221,7 +221,7 @@ def build_footer(csv_name: str, label: str, rows: list[dict], is_15: bool) -> st
         '<div class="foot-conds"><h4>📋 选股条件说明</h4>'
         + "".join(cond_blocks)
         + f'<p class="common">{esc(COMMON_EXCLUDE)}</p>'
-        + f'<p class="common">扫描节奏：交易日 09:30–15:00 共 {len(TICKS_50)} 刻，每 5 分钟一刻。</p>'
+        + f'<p class="common">扫描节奏：交易日 09:30–15:00 共 {len(TICKS_50)} 刻，每 {TICK_MINUTES} 分钟一刻。</p>'
         + "</div>"
     )
     status = (

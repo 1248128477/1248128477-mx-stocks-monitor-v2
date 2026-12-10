@@ -15,7 +15,7 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL
+from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL, SPOT_CACHE_TTL
 
 # 全局 Session：复用 TCP 连接（Keep-Alive），批量请求时省去反复握手；配正常 UA。
 # requests 的 Session 本身线程安全用于只读 GET 的场景在实践中可用；这里每个线程
@@ -451,7 +451,7 @@ def fetch_spot_mx() -> pd.DataFrame | None:
 
 @retry_on_rate_limit()
 def fetch_spot() -> pd.DataFrame:
-    cached = read_cache("spot_em", 600)
+    cached = read_cache("spot_em", SPOT_CACHE_TTL)
     if cached is not None:
         return cached.copy()
 
@@ -465,7 +465,7 @@ def fetch_spot() -> pd.DataFrame:
         if mx is not None and not mx.empty:
             return mx
 
-    cached = read_cache("spot_em", 600)
+    cached = read_cache("spot_em", SPOT_CACHE_TTL)
     if cached is not None:
         return cached.copy()
 
