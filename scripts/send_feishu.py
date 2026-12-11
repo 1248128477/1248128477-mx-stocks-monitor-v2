@@ -98,7 +98,7 @@ def main() -> None:
         reason = "未到该刻" if delta < 0 else "已过推送窗口" if delta > 5 else "非18刻"
         print(f"[feishu] now={now:%H:%M} slot={slot} delta={delta}（{reason}）, skip。")
         print("[feishu] 本 workflow 只负责发15分钟飞书卡片，不抓数据/不写CSV/不生成页面；"
-              "如要测试数据请用 test_push=true，如要补数据请跑5分钟扫描 workflow。")
+              "如要测试数据请用 test_push=true，如要补数据请跑2分钟扫描 workflow。")
         return
     date_text = now.strftime("%Y-%m-%d")
     rows = collect_slot_rows(slot, date_text)

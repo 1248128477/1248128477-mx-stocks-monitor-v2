@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""One-shot 5-minute scan: fetch, screen, write CSV, derive, render, push daily-new card."""
+"""One-shot scan (default 2-min ticks): fetch, screen, write CSV, derive, render, push daily-new card."""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from config.settings import CST, DERIVED_FIELDS, MAIN_FIELDS, TICKS_50, MIN_HISTORY_DAYS  # noqa: E402
 from core import akshare_client as client  # noqa: E402
+from core import eltdx_source  # noqa: E402  （可选批量 K 线源，默认关闭）
 from core.archiver import archive_day, archive_index  # noqa: E402
 from core.conditions import evaluate, is_excluded, num  # noqa: E402
 from core.data_store import (  # noqa: E402
@@ -137,7 +139,16 @@ def make_base(row: dict) -> dict:
     }
 
 
-def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dict:
+def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
+           pre: dict | None = None) -> dict:
+    """enrich 单只票的派生指标。
+
+    pre: 可选的批量预取数据（来自 eltdx），形如
+         {"daily": DataFrame, "5": DataFrame, "15": DataFrame}。
+         命中则用之、跳过对应逐只 HTTP 请求；缺失/None 则回退原逐只源。
+         筹码/资金流/财报不属于 K 线，始终走原逐只源。
+    """
+    pre = pre or {}
     ctx: dict = {
         "MACD": "—", "MACD柱": "—", "上一根MACD柱": "—",
         "15分钟MACD": "—", "15分钟MACD柱": "—", "15分钟上一根MACD柱": "—",
@@ -152,7 +163,7 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dic
         "15分钟涨跌幅(%)": "—", "15分钟收盘价(元)": "—",
         "北向资金": "—", "龙虎榜": "—", "大宗交易": "—",
     }
-    daily = client.fetch_daily(code, start, end)
+    daily = pre.get("daily") if pre.get("daily") is not None else client.fetch_daily(code, start, end)
     if daily is not None and not daily.empty:
         close_col = next((c for c in ("收盘", "close") if c in daily.columns), None)
         closes = daily[close_col].tolist() if close_col else []
@@ -172,7 +183,7 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str) -> dic
         ctx["macd_daily"] = None
 
     for period, key in (("5", "5"), ("15", "15")):
-        frame = client.fetch_min(code, period, min_start, min_end)
+        frame = pre.get(key) if pre.get(key) is not None else client.fetch_min(code, period, min_start, min_end)
         close_col = next((c for c in ("收盘", "close") if c in frame.columns), None) if frame is not None else None
         closes = frame[close_col].tolist() if close_col else []
         snapshot = macd(closes)
@@ -279,8 +290,36 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
     candidates = [base for base in bases if prefilter(base)]
     print(f"[scan] candidates={len(candidates)}")
 
+    # ---- 可选：eltdx 批量预取日线/5分/15分（默认关闭，ELTDX_ENABLED=1 开启）----
+    # 一次批量请求拉全候选池的三类 K 线，替代原本每只票 3 类逐只 HTTP 请求。
+    # 筹码/资金流/财报不属于 K 线，仍走原逐只源。任何异常都静默回退，业务无感。
+    pre_map: dict[str, dict] = {}
+    if candidates and eltdx_source.enabled() and eltdx_source.available():
+        try:
+            _t0 = time.time()
+            codes = [base["代码"] for base in candidates]
+            daily_map = eltdx_source.fetch_daily_batch(codes, count=250, end=end)
+            min5_map = eltdx_source.fetch_min_batch(codes, "5m", count=400, end=min_end)
+            min15_map = eltdx_source.fetch_min_batch(codes, "15m", count=400, end=min_end)
+            for code in codes:
+                pre_map[code] = {
+                    "daily": daily_map.get(code),
+                    "5": min5_map.get(code),
+                    "15": min15_map.get(code),
+                }
+            _hit = sum(1 for v in pre_map.values() if v["daily"] is not None and v["15"] is not None)
+            print(f"[scan] eltdx batch: {_hit}/{len(codes)} codes in {time.time()-_t0:.1f}s")
+            if _hit == 0:
+                print("[scan] eltdx batch returned nothing, fallback to per-stock")
+                pre_map = {}
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] eltdx batch failed, fallback to per-stock: {type(exc).__name__}: {exc}")
+            pre_map = {}
+    elif candidates and eltdx_source.enabled() and not eltdx_source.available():
+        print("[scan] ELTDX_ENABLED=1 but eltdx not installed, fallback to per-stock")
+
     # 并发 enrich：单只票要取日线/5分/15分/筹码/资金流/财报等 6 类数据，含失败重试，
-    # 串行 101 只需 20+ 分钟，5 分钟定时根本跑不完（上一轮没结束下一轮就排队）。
+    # 串行 101 只需 20+ 分钟，2 分钟定时根本跑不完（上一轮没结束下一轮就排队）。
     # 各线程处理不同 code，缓存按 code 分文件、requests 无状态，可安全并发。
     # 并发上限收紧：线程过多 + numpy BLAS 内部多线程叠加，曾在 Actions 触发
     # Segmentation fault（exit 139）。分钟线切腾讯后单只更快，6 线程足够跑完，
@@ -291,7 +330,8 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         future_map = {
-            pool.submit(enrich, base["代码"], start, end, min_start, min_end): base
+            pool.submit(enrich, base["代码"], start, end, min_start, min_end,
+                        pre_map.get(base["代码"])): base
             for base in candidates
         }
         for future in as_completed(future_map):
@@ -370,7 +410,7 @@ def finish(all_new: list[dict], date_text: str, stamp: str, tick: str, *, do_bac
 def close_day(now: datetime) -> None:
     """收盘保险丝：独立补做 15:00 收尾，防 15:00 扫描轮被 concurrency 取消。
 
-    由 close.yml 在 15:30（北京时间）触发，与 5 分钟扫描用不同 concurrency group。
+    由 close.yml 在 15:30（北京时间）触发，与 2 分钟扫描用不同 concurrency group。
     做两件事（幂等，重复跑不产生脏数据）：
       1) 若当天 15:00 最终时点尚未写入 CSV，补扫一次 15:00（补上最后时点的命中）；
       2) 无论 1) 是否执行，都跑一次次日回填——回填只依赖"入选日<今天"的行，
@@ -420,7 +460,7 @@ def close_day(now: datetime) -> None:
 
 def main() -> None:
     now = resolve_now()
-    # 收盘保险丝模式：只补收尾，不进 50 刻白名单守卫。
+    # 收盘保险丝模式：只补收尾，不进刻点白名单守卫。
     if os.environ.get("CLOSE_DAY", "").lower() in {"1", "true", "yes"}:
         close_day(now)
         return
