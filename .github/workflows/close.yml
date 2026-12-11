@@ -2,7 +2,7 @@ name: 收盘收尾（回填+归档，防15:00被取消）
 
 # 保险丝：15:30（北京时间）独立补做一次收盘收尾，防止 15:00 扫描轮被
 # concurrency 取消后，当天收盘快照 + 次日回填缺失。
-# 与 5 分钟扫描用不同的 concurrency group，互不阻塞、互不取消。
+# 与 2 分钟扫描用不同的 concurrency group，互不阻塞、互不取消。
 # 两种触发方式都支持：GitHub 原生 schedule，或 cron-job.org POST workflow_dispatch。
 on:
   schedule:

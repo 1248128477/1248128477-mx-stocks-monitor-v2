@@ -1,4 +1,4 @@
-name: 5分钟扫描与当日新增推送
+name: 2分钟扫描与当日新增推送
 
 # 原生 schedule 已停用。唯一触发源：cron-job.org POST workflow_dispatch。
 on:
@@ -9,7 +9,7 @@ on:
         required: false
         default: ''
       force:
-        description: '忽略 50 刻白名单（仅测试）'
+        description: '忽略刻点白名单（仅测试）'
         required: false
         default: 'false'
         type: boolean

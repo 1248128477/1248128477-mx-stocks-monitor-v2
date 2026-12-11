@@ -1,7 +1,7 @@
 name: 一键补全天数据
 
-# 手动触发：在一个 run 内串行扫描 50 刻，重建当天 csvA/B/C + 15分钟表 + 归档。
-# 只在需要补数据时手动运行（正常盘中每 5 分钟由 monitor.yml 扫描）。
+# 手动触发：在一个 run 内串行扫描全部刻（默认 2 分钟一刻），重建当天 csvA/B/C + 15分钟表 + 归档。
+# 只在需要补数据时手动运行（正常盘中每 2 分钟由 monitor.yml 扫描）。
 on:
   workflow_dispatch:
     inputs:
@@ -29,7 +29,7 @@ permissions:
 
 concurrency:
   group: monitor
-  # 与 5 分钟扫描共用 group，避免补数据和正常扫描同时写 CSV 冲突。
+  # 与 2 分钟扫描共用 group，避免补数据和正常扫描同时写 CSV 冲突。
   cancel-in-progress: false
 
 jobs:
