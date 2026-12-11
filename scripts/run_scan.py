@@ -26,7 +26,6 @@ from core.indicators import limit_up_count, macd, moving_average  # noqa: E402
 from core.renderer import render_all  # noqa: E402
 
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in {"1", "true", "yes"}
-LOCAL_MODE = os.environ.get("LOCAL_MODE", "").lower() in {"1", "true", "yes"}
 
 
 def field(row: dict, *names: str, default=""):
@@ -357,17 +356,13 @@ def finish(all_new: list[dict], date_text: str, stamp: str, tick: str, *, do_bac
         print("[scan] dry run, skip git/pages/feishu")
         return
 
-    if LOCAL_MODE:
-        print("[scan] local mode, skip git/pages; keep feishu")
+    if git("status", "--porcelain"):
+        git("add", "-A")
+        git("commit", "-m", f"chore: scan {stamp}")
+        git("push", "origin", "HEAD")
+        print("[scan] pushed; pages deploy runs in the deploy job")
     else:
-        if git("status", "--porcelain"):
-            git("add", "-A")
-            git("commit", "-m", f"chore: scan {stamp}")
-            git("push", "origin", "HEAD")
-            print("[scan] pushed; pages deploy runs in the deploy job")
-        else:
-            print("[scan] no data changes")
-
+        print("[scan] no data changes")
     if send_card and all_new:
         send_daily_card(all_new, date_text, tick)
 
@@ -383,26 +378,41 @@ def close_day(now: datetime) -> None:
     最后统一归档→渲染→git push（由 close.yml 的 deploy job 部署）。
     """
     date_text = now.strftime("%Y-%m-%d")
-    print(f"[close] start {date_text}")
+    real_now = datetime.now(CST)
+    print(f"[close] start {date_text} (real now {real_now:%Y-%m-%d %H:%M})")
     all_new: list[dict] = []
 
-    # 1) 补扫 15:00：检查任一份主表是否已有当天的 15:00 时点。
-    need_scan = False
-    for condition in ("A", "B", "C"):
-        for row in read_csv(main_path(condition)):
-            if str(row.get("记录日期", ""))[:10] == date_text and "15:00" in str(row.get("入选时点明细", "")):
-                break
-        else:
-            continue
-        break
+    # 【关键守卫】目标收盘时刻必须已经过去，才允许补扫 15:00。
+    # GitHub schedule 延迟很常见：15:30 的 close 任务可能第二天早上才真正跑。
+    # 若此时仍按"{今天} 15:00"补扫，scan_tick 抓到的是当天早上（实为昨收）的
+    # 实时快照，却盖上今天 15:00 的时间戳写入 CSV/页面——这正是"昨天15点内容
+    # 被写成今天15点"的根因。延迟到收盘前运行时，坚决跳过 15:00 补扫。
+    # 注意：手动补历史日期（close_date=过去某天）时 target_close < real_now，
+    # 守卫放行，不影响正常补录。
+    target_close = datetime.strptime(f"{date_text} 15:00", "%Y-%m-%d %H:%M").replace(tzinfo=CST)
+    if target_close > real_now:
+        print(f"[close] 目标收盘 {target_close:%Y-%m-%d %H:%M} 尚未到来"
+              f"（真实当前 {real_now:%Y-%m-%d %H:%M}），整体跳过收盘收尾，"
+              f"不补扫/不回填/不归档/不推送，以防把隔夜快照写成今日收盘")
+        return
     else:
-        need_scan = True
+        # 1) 补扫 15:00：检查任一份主表是否已有当天的 15:00 时点。
+        need_scan = False
+        for condition in ("A", "B", "C"):
+            for row in read_csv(main_path(condition)):
+                if str(row.get("记录日期", ""))[:10] == date_text and "15:00" in str(row.get("入选时点明细", "")):
+                    break
+            else:
+                continue
+            break
+        else:
+            need_scan = True
     if need_scan:
-        close_now = datetime.strptime(f"{date_text} 15:00", "%Y-%m-%d %H:%M").replace(tzinfo=CST)
+        close_now = target_close
         print(f"[close] 15:00 tick missing, rescanning")
         all_new, _ = scan_tick(close_now)
     else:
-        print(f"[close] 15:00 tick already present, skip rescan")
+        print(f"[close] 15:00 tick already present or future, skip rescan")
 
     # 2) 统一收尾（含次日回填）。回填幂等：已完成的行会被跳过。
     finish(all_new, date_text, f"{date_text} 15:30", "15:30", do_backfill=True)
@@ -413,6 +423,14 @@ def main() -> None:
     # 收盘保险丝模式：只补收尾，不进 50 刻白名单守卫。
     if os.environ.get("CLOSE_DAY", "").lower() in {"1", "true", "yes"}:
         close_day(now)
+        return
+    # 【未来时刻守卫】定时若被延迟到次日早上才跑，resolve_now() 取到的是早上时间，
+    # 本身不会踩到 15:00；但手动补扫若误填了"今天15:00"而实际还没到点，同样会把
+    # 隔夜快照写成今日收盘。这里对"目标时刻晚于真实当前"的情形统一拒绝。
+    real_now = datetime.now(CST)
+    if now > real_now + timedelta(minutes=1) and not os.environ.get("FORCE", ""):
+        print(f"[scan] 目标时刻 {now:%Y-%m-%d %H:%M} 晚于真实当前 {real_now:%Y-%m-%d %H:%M}，"
+              f"拒绝把隔夜/未到点数据写成该时刻，跳过（确需补录请设 FORCE=1 或 CLOSE_DAY）")
         return
     tick = now.strftime("%H:%M")
     if tick not in TICKS_50 and not os.environ.get("FORCE", ""):
