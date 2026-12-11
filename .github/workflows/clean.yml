@@ -1,0 +1,108 @@
+name: 清理误写脏数据（按日期+时刻）
+
+# 场景：定时任务被延迟到次日早上，把"隔夜快照"按"{今天} 15:00"误写入 CSV。
+# 在网页 Actions 页点 Run workflow 即可完成"预览 → 删除 → 重新渲染 → 部署"，
+# 无需本地命令行。默认 dry_run=true 只预览，确认日志后再设 false 正式清理。
+
+on:
+  workflow_dispatch:
+    inputs:
+      clean_date:
+        description: '要清理的日期（北京时间），如 2026-12-11'
+        required: true
+        default: ''
+      clean_time:
+        description: '要清理的时刻，如 15:00'
+        required: true
+        default: '15:00'
+      dry_run:
+        description: '预览模式：true 只预览不删；确认后改 false 正式清理并部署'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -q
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Clean bad tick
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          PYTHONIOENCODING: utf-8
+          TZ: Asia/Shanghai
+        run: python scripts/clean_bad_tick.py "${{ github.event.inputs.clean_date }}" "${{ github.event.inputs.clean_time }}"
+
+      - name: Rebuild pages
+        if: ${{ github.event.inputs.dry_run == 'false' }}
+        run: python scripts/build_pages.py
+
+      - name: Commit and push
+        if: ${{ github.event.inputs.dry_run == 'false' }}
+        run: |
+          if git status --porcelain; then
+            git add -A
+            git commit -m "chore: clean bad tick ${{ github.event.inputs.clean_date }} ${{ github.event.inputs.clean_time }}"
+            git push origin HEAD
+          else
+            echo "no changes to commit"
+          fi
+
+      - name: Prepare site
+        if: ${{ github.event.inputs.dry_run == 'false' }}
+        run: |
+          mkdir -p _site
+          cp web/*.html _site/
+          cp data/*.csv _site/
+          cp web/indexA.html _site/index.html
+          if [ -d archive ]; then mkdir -p _site/archive; cp -r archive/* _site/archive/; fi
+
+      - name: Upload pages artifact
+        if: ${{ github.event.inputs.dry_run == 'false' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: clean
+    if: ${{ github.event.inputs.dry_run == 'false' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
