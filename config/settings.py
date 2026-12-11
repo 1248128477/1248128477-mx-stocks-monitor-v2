@@ -13,8 +13,9 @@ CST = timezone(timedelta(hours=8))
 SITE_URL = "https://1248128477.github.io/monitor/"
 
 # 抓取间隔（分钟）：默认 2 分钟一刻（在实时性与稳定性之间折中），可用环境变量
-# TICK_MINUTES 覆盖（1/2/3/5…）。5 分钟是历史默认值，1 分钟最贴近手机但对单轮
-# 耗时要求苛刻（需 <60s）；2 分钟间隔 120s、缓存 TTL 110s，余量更足不易堆积失败。
+# TICK_MINUTES 覆盖（1/2/3/5…）。1 分钟最贴近手机但对单轮耗时要求苛刻（需 <60s）；
+# 2 分钟间隔 120s、缓存 TTL 110s，余量更足不易堆积失败。本项目的扫描频率已定版 2 分钟，
+# cron-job.org 的扫描任务分钟字段填 */2。
 TICK_MINUTES = max(1, min(30, int(os.environ.get("TICK_MINUTES", "2"))))
 
 
