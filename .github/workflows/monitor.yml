@@ -76,6 +76,9 @@ jobs:
           # 妙想选股 API Key（仓库 Settings → Secrets → Actions 新建 EM_API_KEY）。
           # 未配置时脚本自动回退到新浪全量源，不影响运行。
           EM_API_KEY: ${{ secrets.EM_API_KEY }}
+          # eltdx 批量加速：默认 0（关闭）。务必先手动触发 probe_eltdx.yml，
+          # 日志打印 PASS 后再改为 '1'；境外 runner 连不上时保持 0，自动用原逐只源。
+          ELTDX_ENABLED: '0'
           # 稳定性：强制 numpy/pandas BLAS 单线程，避免与业务线程池叠加触发
           # Segmentation fault（exit 139）。多个库都认这些变量，统一设为 1。
           OPENBLAS_NUM_THREADS: '1'
