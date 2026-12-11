@@ -71,8 +71,8 @@ scripts/     run_scan 单刻扫描 / batch_scan 一键补全天 / send_feishu �
   （腾讯 0.4s/只硬节流，全市场要几十分钟）。开启 eltdx 后，三类 K 线改为**一次批量请求拉全候选池**
   （本地实测全市场十几秒），筹码/资金流/财报仍走原逐只源。
   - **开启**：环境变量 `ELTDX_ENABLED=1`（`requirements.txt` 已含 `eltdx==3.3.8`）。未开启或任何失败都自动回退原链路，业务无感。
-  - **⚠️ 先在 Actions 验证连通性**：境外 runner 可能连不上国内通达信服务器。先手动触发 `probe_eltdx.yml` workflow，日志打印 `PASS` 再开启；打印连接失败则说明此环境不可用，维持默认。
-  - **本地/飞牛 NAS**：已实测 eltdx 可连可用，建议在这些环境开启。
+  - **⚠️ GitHub Pages + Actions 用户必须先验证**：本项目跑在境外 runner 上，可能连不上国内通达信服务器。**先手动触发 `probe_eltdx.yml` workflow**，日志打印 `PASS` 再把 `monitor.yml` 里 `ELTDX_ENABLED` 改为 `'1'`；打印连接失败则说明此环境不可用，保持 `'0'`（自动走原逐只源）。
+  - 连接超时 `ELTDX_CONNECT_TIMEOUT`（默认 15s）+ 失败熔断：连不上时 15 秒内失败并本次不再重试，不会拖垮 2 分钟扫描节奏。
   - **许可证**：eltdx 走通达信 7709 非公开协议，ELTDX Research-Only License **仅允许个人学习/研究/非商业用途**，禁止商业服务/数据转售/自动交易。个人自用 + 推飞书在允许范围内。
   - 可调参数：`ELTDX_SERVERS` / `ELTDX_CONNS` / `ELTDX_BATCH` / `ELTDX_DAY_COUNT` / `ELTDX_MIN_COUNT`。
 - **次日回填**：每日 15:00 扫描后自动回填"待跟踪"历史行的次日收盘/最高/策略收益与跟踪
