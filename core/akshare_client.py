@@ -44,7 +44,7 @@ HIST_DAILY_TX = _first_callable("stock_zh_a_hist_tx")
 # 分钟线统一走新浪：东财 push2（stock_zh_a_hist_min_em）在实网与沙箱均被限流，
 # 且单日 15 分钟线只有 16 根、不够 macd() 的 30 根门槛。新浪 stock_zh_a_minute
 # 一次返回数百根跨日分钟线，天然够算 5/15 分钟 MACD；最后一根为当前进行中的
-# K 线，收盘价随行情实时变动，正好满足"50 刻动态刷新"的语义。
+# K 线，收盘价随行情实时变动，正好满足"每刻动态刷新"的语义。
 HIST_MIN_SINA = _first_callable("stock_zh_a_minute")
 CYQ = _first_callable("stock_cyq_em")
 FUND_FLOW = _first_callable("stock_fund_flow_individual_hist_em", "stock_individual_fund_flow")
@@ -707,7 +707,7 @@ def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | No
     _min_tencent_direct 里各自映射正确，共用 _normalize_min 归一化。
     start 参数仅为兼容旧调用签名而保留——用 end 截断到当前刻即可。
     """
-    # key 必须包含 end（当前刻），否则 50 刻之间会复用同一份缓存，拿到的始终是
+    # key 必须包含 end（当前刻），否则各刻之间会复用同一份缓存，拿到的始终是
     # 第一刻的陈旧快照，导致每刻的 5/15 分钟 MACD 与收盘价完全相同。
     key = f"min_{period}_{code}_{end}"
     cached = read_cache(key, MIN_CACHE_TTL)

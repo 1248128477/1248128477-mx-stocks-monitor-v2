@@ -35,7 +35,7 @@ def archive_day(date_text: str) -> int:
     }
     total = 0
     for condition in ("A", "B", "C"):
-        # 主表（5 分钟）
+        # 主表（按 TICK_MINUTES 扫描，默认 2 分钟）
         rows = [
             r for r in read_csv(main_path(condition))
             if str(r.get("记录日期", ""))[:10] == date_text
