@@ -15,7 +15,7 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL, SPOT_CACHE_TTL
+from config.settings import CACHE_DIR, CST, EM_PER_STOCK, MIN_CACHE_TTL, SPOT_CACHE_TTL
 
 # 全局 Session：复用 TCP 连接（Keep-Alive），批量请求时省去反复握手；配正常 UA。
 # requests 的 Session 本身线程安全用于只读 GET 的场景在实践中可用；这里每个线程
@@ -747,11 +747,17 @@ def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | No
 
 @retry_on_rate_limit()
 def fetch_cyq(code: str) -> pd.DataFrame | None:
+    """筹码分布（东财 stock_cyq_em）。
+
+    【默认跳过】该接口走东财 push2：实网长期限流取不到数据，且其内部
+    py_mini_racer 在并发 enrich 线程中会触发 Segmentation fault（exit 139）。
+    默认只复用缓存（key=cyq_<code>，TTL 1 小时）；确需直连设 EM_PER_STOCK=1。
+    """
     key = f"cyq_{code}"
     cached = read_cache(key, 3600)
     if cached is not None:
         return cached.copy()
-    if CYQ is None:
+    if CYQ is None or not EM_PER_STOCK:
         return None
     try:
         df = CYQ(symbol=code, adjust="")
@@ -765,14 +771,26 @@ def fetch_cyq(code: str) -> pd.DataFrame | None:
 
 @retry_on_rate_limit()
 def fetch_fund_flow(code: str) -> pd.DataFrame | None:
+    """逐只资金流（备用路径）。
+
+    主路径已改为同花顺全市场批量（core/fund_flow_batch.py），本函数仅作兜底：
+    批量源不可用时尝试逐只取。
+
+    【重要修复】东财 `stock_fund_flow_individual_hist_em` 的形参是 `stock`，
+    不是 `symbol`——原代码传 `symbol=code` 抛 TypeError 被 except 吞掉，
+    导致本函数恒返回 None，B 条件「主力净流入>0」永远 False、B 永远 0 命中。
+    """
     key = f"fund_{code}"
     cached = read_cache(key, 3600)
     if cached is not None:
         return cached.copy()
-    if FUND_FLOW is None:
+    # 【默认跳过】东财逐只资金流走 push2，长期限流 + mini_racer 段错误风险。
+    # 主路径是同花顺全市场批量（core/fund_flow_batch.py）；确需直连设 EM_PER_STOCK=1。
+    if FUND_FLOW is None or not EM_PER_STOCK:
         return None
     try:
-        df = FUND_FLOW(symbol=code, market=market_of(code))
+        # 东财该接口形参为 stock= / market=
+        df = FUND_FLOW(stock=code, market=market_of(code))
         if df is not None and not df.empty:
             write_cache(key, df)
             return df
