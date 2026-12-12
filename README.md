@@ -217,6 +217,13 @@ FEISHU_SECRET=你的飞书签名密钥
 
 保存。不要填到 `.env.example` 里。
 
+其余变量都有安全默认值，可不填：
+
+- 时区/编码（`TZ=Asia/Shanghai`、`PYTHONIOENCODING=utf-8`）、BLAS 单线程防段错误变量已在
+  `docker-compose.yml` 中兜底写死，旧版 `.env` 缺项也不会触发段错误。
+- 抓取节奏默认 **2 分钟一刻**（`TICK_MINUTES=2`，约 122 刻/日），无需填写；要改间隔见第 5 步。
+- eltdx 批量加速默认关闭（`ELTDX_ENABLED=0`），本地部署想开启见下方「本地开启 eltdx 加速」。
+
 ### 第 3 步：开启 SSH 并启动网页
 
 飞牛「设置 → 终端/SSH」开启 SSH。
@@ -300,6 +307,35 @@ http://飞牛IP:8080
 ```
 
 外网用飞牛自带的远程访问 / DDNS / 反向代理，并建议套 HTTPS。
+
+### 本地开启 eltdx 加速（可选，推荐飞牛 NAS 用）
+
+eltdx 把每只票逐只抓的**日线/5分/15分 K 线**改成一次批量请求拉全候选池，全市场十几秒完成
+（原逐只源受腾讯 0.4s/只硬节流，要几十分钟）。**本地/飞牛 NAS 在国内网络，正是 eltdx 最适合的场景**——
+GitHub Actions 的境外 runner 反而常连不上国内通达信服务器。
+
+操作步骤：
+
+1. 先验证连通性（在 SSH 里执行）：
+
+   ```bash
+   cd /vol1/1000/monitor
+   docker compose run --rm scanner python scripts/probe_eltdx.py
+   ```
+
+   打印 `PASS` 才能开；打印 `FAIL ... 连接失败` 就保持关闭，自动走原逐只源，不影响使用。
+
+2. 验证通过后，编辑 `.env`，加一行（默认已关闭）：
+
+   ```env
+   ELTDX_ENABLED=1
+   ```
+
+3. 下次扫描自动生效。筹码/资金流/财报仍走原逐只源，任何失败都会自动回退，业务无感。
+
+> 许可证提醒：eltdx 走通达信 7709 非公开协议，ELTDX Research-Only 仅限个人学习/研究/非商业用途，
+> 禁止商业服务/数据转售/自动交易。个人自用 + 推飞书在允许范围内。
+> 默认参数（`ELTDX_SERVERS/CONNS/BATCH/...`）已内置，一般无需在 `.env` 里填；需要调参见 `.env.example`。
 
 ### 本地模式和 GitHub 的区别
 
