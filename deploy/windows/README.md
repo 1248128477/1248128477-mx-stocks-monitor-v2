@@ -1,6 +1,6 @@
 # monitor — Windows 电脑本地部署（推荐方案）
 
-一台普通 Windows 电脑即可，无需服务器 / Docker / 飞牛 NAS / GitHub Actions。
+一台普通 Windows 电脑即可，无需服务器 / Docker / NAS / GitHub Actions。
 数据抓到本地 CSV、页面在本地浏览器看、飞书照常推送；不依赖 git push 和 GitHub Pages。
 
 ## 目录结构
