@@ -5,6 +5,35 @@ from datetime import timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_dotenv(path: Path) -> None:
+    """轻量 .env 加载：仅在环境变量未设置时填入，不覆盖真实环境/CI 注入的值。
+
+    Windows 本地部署用；GitHub Actions 没有 .env 文件，函数直接返回，零影响。
+    """
+    if not path.exists():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not key or key in os.environ:
+            continue
+        # 去掉可选的成对引号
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ[key] = value
+
+
+_load_dotenv(ROOT / ".env")
+
 DATA_DIR = ROOT / "data"
 WEB_DIR = ROOT / "web"
 CACHE_DIR = ROOT / "cache"
