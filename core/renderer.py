@@ -19,6 +19,7 @@ DISPLAY_5 = [
     "量比", "换手率(%)", "成交额(万)", "振幅(%)", "MACD", "15分钟MACD",
     "获利比例", "平均成本(元)", "90成本-低(元)", "90成本-高(元)",
     "北向资金", "龙虎榜", "大宗交易", "所属行业",
+    "所属板块", "板块热度", "板块排名", "板块内排名",
 ]
 DISPLAY_15 = ["时刻", *DISPLAY_5]
 
@@ -222,7 +223,7 @@ def build_footer(csv_name: str, label: str, rows: list[dict], is_15: bool) -> st
     generated = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     last_update = last_data_time(rows, is_15)
     cond_blocks = []
-    for key in ("A", "B", "C"):
+    for key in ("A", "B", "C", "D"):
         current = "　◀ 当前页" if key == condition else ""
         cond_blocks.append(
             f'<h4>条件 {key}{current}</h4><p>{esc(CONDITIONS_TEXT.get(key, ""))}</p>'
