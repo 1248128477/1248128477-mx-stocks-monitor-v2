@@ -15,7 +15,7 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from config.settings import CACHE_DIR, CST, EM_PER_STOCK, MIN_CACHE_TTL, SPOT_CACHE_TTL
+from config.settings import CACHE_DIR, CST, MIN_CACHE_TTL, SPOT_CACHE_TTL
 
 # 全局 Session：复用 TCP 连接（Keep-Alive），批量请求时省去反复握手；配正常 UA。
 # requests 的 Session 本身线程安全用于只读 GET 的场景在实践中可用；这里每个线程
@@ -37,18 +37,22 @@ def _first_callable(*names):
     return None
 
 
-SPOT_EM = _first_callable("stock_zh_a_spot_em")
 SPOT_SINA = _first_callable("stock_zh_a_spot_sina", "stock_zh_a_spot")
-# 日线不再用东财 EM（push2his 常 502、慢失败拖累整轮），只用腾讯 + 新浪直连。
+# 日线走腾讯（stock_zh_a_hist_tx），新浪直连兜底。
 HIST_DAILY_TX = _first_callable("stock_zh_a_hist_tx")
-# 分钟线统一走新浪：东财 push2（stock_zh_a_hist_min_em）在实网与沙箱均被限流，
-# 且单日 15 分钟线只有 16 根、不够 macd() 的 30 根门槛。新浪 stock_zh_a_minute
-# 一次返回数百根跨日分钟线，天然够算 5/15 分钟 MACD；最后一根为当前进行中的
-# K 线，收盘价随行情实时变动，正好满足"每刻动态刷新"的语义。
-HIST_MIN_SINA = _first_callable("stock_zh_a_minute")
-CYQ = _first_callable("stock_cyq_em")
-FUND_FLOW = _first_callable("stock_fund_flow_individual_hist_em", "stock_individual_fund_flow")
+# 东财财报（datacenter-web 通道，实测稳定 1.0s/只）——**唯一保留的东财接口**。
 FIN_ABSTRACT = _first_callable("stock_financial_abstract")
+
+# ------------------------------------------------------------------
+# 已移除的东财 push2 系接口（实测 push2his/push2 全部 Push2RateLimitError，
+# 且其内部 py_mini_racer 在并发 enrich 线程中触发 Segmentation fault）：
+#   stock_zh_a_spot_em          全市场快照  → 改用新浪 _spot_sina_full + 腾讯补量比
+#   stock_zh_a_hist_em          日线        → 改用腾讯 / 新浪 / eltdx 批量
+#   stock_zh_a_hist_min_em      分钟线      → 改用腾讯 mkline / 新浪直连 / eltdx 批量
+#   stock_cyq_em                筹码分布    → 改用 core/chip_estimate.py 本地估算
+#   stock_fund_flow_individual_hist_em 资金流 → 改用 core/fund_flow_batch.py 同花顺全市场批量
+# 详见 docs/数据源选型.md（scripts/bench_sources.py 可复现）。
+# ------------------------------------------------------------------
 
 
 def market_of(code: str) -> str:
@@ -58,16 +62,19 @@ def market_of(code: str) -> str:
     return "sz"
 
 
-# 东财 clist 直连兜底：akshare 的 stock_zh_a_spot_em 底层写死 push2.eastmoney.com，
-# 该主域在实网/Actions 常返回 502；而 82.push2.eastmoney.com 子域可用。直连拿全字段
-# 快照（含量比/换手/市值/振幅/今开/主力净流入），避免回退新浪缺字段导致整刻跳过。
+# 东财 clist 直连：akshare 的 stock_zh_a_spot_em 底层写死 push2.eastmoney.com，
+# 该主域在实网/Actions 常返回 502；而 82.push2.eastmoney.com 子域可用。
+# 直连一次拿全市场全字段快照，含 akshare 封装拿不到的：
+#   f22 涨速 / f62 主力净流入-净额 / f184 主力净占比 / f100 所属行业
+# —— 这四个正是项目表头里长期为空（恒「—」）的字段。
 _EM_SPOT_HOSTS = ("82.push2.eastmoney.com", "push2.eastmoney.com")
 _EM_SPOT_FIELDS = {
     "f12": "代码", "f14": "名称", "f2": "最新价", "f3": "涨跌幅",
     "f4": "涨跌额", "f5": "成交量", "f6": "成交额", "f7": "振幅",
     "f8": "换手率", "f10": "量比", "f9": "市盈率-动态", "f23": "市净率",
     "f20": "总市值", "f21": "流通市值", "f17": "今开", "f18": "昨收",
-    "f22": "涨速", "f62": "主力净流入-净额",
+    "f22": "涨速", "f62": "主力净流入-净额", "f184": "主力净占比",
+    "f100": "所属行业",
 }
 _EM_SPOT_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"  # 沪深主板+创业+科创，排除北证
 
@@ -450,6 +457,54 @@ def fetch_spot_mx() -> pd.DataFrame | None:
 
 
 @retry_on_rate_limit()
+def _merge_em_extras(df: pd.DataFrame) -> pd.DataFrame:
+    """把东财直连的**补充字段**合并进新浪主源快照。
+
+    新浪快照缺 4 个表头字段（长期恒「—」）：
+        涨速(f22) / 主力净流入-净额(f62) / 主力净占比(f184) / 所属行业(f100)
+    东财 82.push2 子域直连一次能拿全市场这些字段（约 4 秒）。
+
+    设计取舍：**新浪仍是主干**（稳定），东财只做"字段增强"——
+    直连失败就静默跳过，不影响主流程；成功则把这 4 个字段按代码合进去。
+    """
+    if df is None or df.empty or "代码" not in df.columns:
+        return df
+    # 已缓存的东财补充字段（TTL 5 分钟），避免每刻重复直连
+    extra = read_cache("spot_em_extra", SPOT_CACHE_TTL)
+    if extra is None:
+        try:
+            em = _spot_em_direct()
+        except Exception:  # noqa: BLE001
+            em = None
+        if em is None or em.empty:
+            write_cache("spot_em_extra", {})
+            return df
+        extra = {}
+        for _, row in em.iterrows():
+            code = str(row.get("代码", "")).strip().zfill(6)
+            if not code or code == "000000":
+                continue
+            extra[code] = {
+                "涨速": row.get("涨速"),
+                "主力净流入-净额": row.get("主力净流入-净额"),
+                "主力净占比": row.get("主力净占比"),
+                "所属行业": row.get("所属行业"),
+            }
+        write_cache("spot_em_extra", extra)
+        print(f"[akshare] merged eastmoney extra fields: {len(extra)} codes")
+    if not extra:
+        return df
+
+    out = df.copy()
+    codes = out["代码"].astype(str).str.strip().str.zfill(6)
+    for col in ("涨速", "主力净流入-净额", "主力净占比", "所属行业"):
+        if col not in out.columns:
+            out[col] = None
+        fill = codes.map(lambda c: (extra.get(c) or {}).get(col))
+        out[col] = out[col].where(out[col].notna(), fill)
+    return out
+
+
 def fetch_spot() -> pd.DataFrame:
     cached = read_cache("spot_em", SPOT_CACHE_TTL)
     if cached is not None:
@@ -480,24 +535,15 @@ def fetch_spot() -> pd.DataFrame:
         if "量比" in df.columns and df["量比"].notna().sum() == 0:
             print("[akshare] tencent ratio unavailable, mark degraded")
             df = df.assign(_degraded=True)
+        df = _merge_em_extras(df)
         write_cache("spot_em", df)
         return df
 
-    # 兜底 1：东财可用子域直连（全字段，含量比）。
+    # 兜底 1：东财可用子域直连（全字段，含量比/涨速/主力净流入/行业）。
     df = _spot_em_direct()
     if df is not None and not df.empty:
         write_cache("spot_em", df)
         return df
-
-    # 兜底 2：akshare 封装（其底层 push2 主域，偶尔可用）。
-    if SPOT_EM is not None:
-        try:
-            df = SPOT_EM()
-            if df is not None and not df.empty:
-                write_cache("spot_em", df)
-                return df
-        except Exception as exc:  # noqa: BLE001
-            print(f"[akshare] spot_em unavailable: {type(exc).__name__}")
 
     # 最后兜底：新浪封装（缺量比/换手/市值）——打标记让上层跳过，避免误判无信号。
     if SPOT_SINA is not None:
@@ -730,78 +776,42 @@ def fetch_min(code: str, period: str, start: str, end: str) -> pd.DataFrame | No
             write_cache(key, out)
             return out
 
-    # 兜底 2：akshare 封装（仅当个别环境仍保留 stock_zh_a_minute 时生效）。
-    if HIST_MIN_SINA is not None:
-        try:
-            df = HIST_MIN_SINA(symbol=f"{market_of(code)}{code}", period=period, adjust="")
-            if df is None or df.empty:
-                return None
-            out = _normalize_min(df, end)
-            if out is not None and not out.empty:
-                write_cache(key, out)
-                return out
-        except Exception as exc:  # noqa: BLE001
-            print(f"[akshare] sina min failed {code}/{period}: {type(exc).__name__}")
+    # 兜底 2：东财 push2 系（stock_zh_a_hist_min_em）已移除——实测限流，
+    # 且单日 15 分钟线只有 16 根、不够 macd() 的 30 根门槛。主力是腾讯 mkline，
+    # 兜底是新浪直连，eltdx 批量在 scan 层优先。
     return None
 
 
 @retry_on_rate_limit()
 def fetch_cyq(code: str) -> pd.DataFrame | None:
-    """筹码分布（东财 stock_cyq_em）。
+    """筹码分布（**只读缓存**）。
 
-    【默认跳过】该接口走东财 push2：实网长期限流取不到数据，且其内部
-    py_mini_racer 在并发 enrich 线程中会触发 Segmentation fault（exit 139）。
-    默认只复用缓存（key=cyq_<code>，TTL 1 小时）；确需直连设 EM_PER_STOCK=1。
+    东财 `stock_cyq_em` 走 push2，实测长期限流且会触发段错误，已彻底移除。
+    现在只复用本地缓存（key=cyq_<code>，TTL 1 小时）；
+    缓存没有时由 core/chip_estimate.py 用日线成交量加权成本分布本地估算。
     """
     key = f"cyq_{code}"
     cached = read_cache(key, 3600)
     if cached is not None:
         return cached.copy()
-    if CYQ is None or not EM_PER_STOCK:
-        return None
-    try:
-        df = CYQ(symbol=code, adjust="")
-        if df is not None and not df.empty:
-            write_cache(key, df)
-            return df
-    except Exception:  # noqa: BLE001
-        pass
     return None
 
 
 @retry_on_rate_limit()
 def fetch_fund_flow(code: str) -> pd.DataFrame | None:
-    """逐只资金流（备用路径）。
+    """逐只资金流（**只读缓存**，东财直连已移除）。
 
-    主路径已改为同花顺全市场批量（core/fund_flow_batch.py），本函数仅作兜底：
-    批量源不可用时尝试逐只取。
+    东财 `stock_fund_flow_individual_hist_em` 走 push2his，实测长期限流，
+    且原代码传 `symbol=`（正确形参是 `stock=`）抛 TypeError 被吞 →
+    「主力净流入」恒为「—」→ B 条件永远 0 命中。该接口已彻底移除。
 
-    【重要修复】东财 `stock_fund_flow_individual_hist_em` 的形参是 `stock`，
-    不是 `symbol`——原代码传 `symbol=code` 抛 TypeError 被 except 吞掉，
-    导致本函数恒返回 None，B 条件「主力净流入>0」永远 False、B 永远 0 命中。
+    现在资金流主路径是 **同花顺全市场批量**（core/fund_flow_batch.py，
+    一次拿 5220 只，约 9 秒），本函数仅复用本地缓存兜底。
     """
     key = f"fund_{code}"
     cached = read_cache(key, 3600)
     if cached is not None:
         return cached.copy()
-    # 【默认跳过】东财逐只资金流走 push2，长期限流 + mini_racer 段错误风险。
-    # 主路径是同花顺全市场批量（core/fund_flow_batch.py）；确需直连设 EM_PER_STOCK=1。
-    if FUND_FLOW is None or not EM_PER_STOCK:
-        return None
-    try:
-        # 东财该接口形参为 stock= / market=
-        df = FUND_FLOW(stock=code, market=market_of(code))
-        if df is not None and not df.empty:
-            write_cache(key, df)
-            return df
-    except Exception:  # noqa: BLE001
-        try:
-            df = FUND_FLOW(symbol=code)
-            if df is not None and not df.empty:
-                write_cache(key, df)
-                return df
-        except Exception:  # noqa: BLE001
-            pass
     return None
 
 
