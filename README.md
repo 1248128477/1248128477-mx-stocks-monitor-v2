@@ -178,7 +178,7 @@ python scripts/build_pages.py
 
 ## Windows 电脑本地部署（推荐方案）
 
-一台普通 Windows 电脑即可，无需服务器 / Docker / 飞牛 NAS / GitHub Actions。
+一台普通 Windows 电脑即可，无需服务器 / Docker / NAS / GitHub Actions。
 完整步骤见 **[deploy/windows/README.md](deploy/windows/README.md)**，脚本都在 `deploy/windows/`。
 
 快速开始：
