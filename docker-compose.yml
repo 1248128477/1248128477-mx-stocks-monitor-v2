@@ -12,6 +12,16 @@ services:
     build: .
     container_name: monitor-scanner
     env_file: .env
+    # 兜底：与 GitHub Actions workflow 保持一致，防止旧版 .env 缺这些变量时
+    # numpy/pandas BLAS 多线程与业务线程池叠加触发 Segmentation fault（exit 139）。
+    # 这里写死的值会覆盖 .env 同名项（这几项本来就该固定为 1）。
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONIOENCODING: utf-8
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
     volumes:
       - ./data:/app/data
       - ./cache:/app/cache
