@@ -28,6 +28,9 @@ from core.indicators import limit_up_count, macd, moving_average  # noqa: E402
 from core.renderer import render_all  # noqa: E402
 
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in {"1", "true", "yes"}
+# LOCAL_MODE=1：本地部署专用。照常抓数/写 CSV/归档/渲染/推飞书，但不 git push，
+# 也不依赖 GitHub Pages——页面由本地静态服务器提供。GitHub Actions 环境不设此项。
+LOCAL_MODE = os.environ.get("LOCAL_MODE", "").strip().lower() in {"1", "true", "yes"}
 
 
 def field(row: dict, *names: str, default=""):
@@ -396,7 +399,10 @@ def finish(all_new: list[dict], date_text: str, stamp: str, tick: str, *, do_bac
         print("[scan] dry run, skip git/pages/feishu")
         return
 
-    if git("status", "--porcelain"):
+    if LOCAL_MODE:
+        # 本地部署：数据已落到本地 CSV/archive/web，无需 git push，也不推 Pages。
+        print("[scan] LOCAL_MODE=1, skip git push (local files updated)")
+    elif git("status", "--porcelain"):
         git("add", "-A")
         git("commit", "-m", f"chore: scan {stamp}")
         git("push", "origin", "HEAD")
