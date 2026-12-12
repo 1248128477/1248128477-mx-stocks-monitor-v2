@@ -130,12 +130,25 @@ def make_base(row: dict) -> dict:
         "市盈率TTM": field(row, "市盈率-动态", "市盈率TTM"),
         "市净率": field(row, "市净率"),
         "基准价(元)": field(row, "今开", "开盘价"),
+        # 所属行业：东财直连快照的 f100（新浪快照没有该字段）。
+        # 「所属板块」是它的展示别名——用户要的是"股大概是哪个板块"。
         "所属行业": field(row, "所属行业", default="—"),
+        "所属板块": field(row, "所属行业", default="—"),
+        # 涨速：东财直连的 f22（新浪没有）。eltdx 1 分钟线算的涨速会在 enrich 里覆盖。
+        "涨速(%)": field(row, "涨速", default="—"),
         # B 专用字段：妙想一次请求直接返回，避免再靠 akshare 逐只接口抓（那些接口
         # 在 Actions 里失败/限流会让这些字段变「—」，导致 B 恒不选）。
         # 单位统一：主力净额/扣非净利润在 mx_client 已是「元」，这里换算成万/亿；
         # 负债率带「|报告期」后缀，取数字部分。
-        "主力净流入(万)": _mx_money_div(field(row, "主力净额"), 10000),
+        # 主力净流入优先用东财直连的 f62（东财口径「主力」大单口径，与选股语义最贴），
+        # 妙想的「主力净额」作为补充（东财直连不可用时才有值）。
+        # 注意不能用 `or`：0 是有效值（净流入恰好为 0），只有 "—" 才算缺失。
+        "主力净流入(万)": (
+            _mx_money_div(field(row, "主力净流入-净额"), 10000)
+            if field(row, "主力净流入-净额") not in ("", None, "—")
+            else _mx_money_div(field(row, "主力净额"), 10000)
+        ),
+        "主力净占比(%)": _mx_num(field(row, "主力净占比")),
         "扣非净利润(亿)": _mx_money_div(field(row, "扣非净利润"), 1e8),
         "资产负债率(%)": _mx_num(field(row, "资产负债率")),
         "MA5(元)": _mx_num(field(row, "MA5")),
@@ -144,7 +157,8 @@ def make_base(row: dict) -> dict:
 
 def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
            pre: dict | None = None, fund_batch: dict | None = None,
-           price: float | None = None) -> dict:
+           price: float | None = None, extra: dict | None = None,
+           sector_data: dict | None = None) -> dict:
     """enrich 单只票的派生指标。
 
     pre: 可选的批量预取数据（来自 eltdx），形如
@@ -153,9 +167,16 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
     fund_batch: 可选的全市场资金流批量字典（来自 core/fund_flow_batch.py），
          形如 {代码: {"净额": 元, ...}}。命中则直接取净额，省掉逐只资金流请求。
     price: 可选的当前价，用于筹码「获利比例」的本地估算。
+    extra: 可选的补充字段批量字典（来自 core/extra_fields.py），
+         形如 {"zt": {代码:次数}, "lhb": {代码:详情}, "dzjy": {代码:详情}}。
+    sector_data: 可选的板块数据（来自 core/sector.py），形如
+         {"spot": {行业代码: {名称,涨跌幅,排名,总数}}, "map": {代码: 行业名},
+          "hot": [热点概念…]}。
     """
     pre = pre or {}
     fund_batch = fund_batch or {}
+    extra = extra or {}
+    sector_data = sector_data or {}
     ctx: dict = {
         "MACD": "—", "MACD柱": "—", "上一根MACD柱": "—",
         "15分钟MACD": "—", "15分钟MACD柱": "—", "15分钟上一根MACD柱": "—",
@@ -241,9 +262,10 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
         ctx["主力净流入(万)"] = round(main / 10000, 2) if main is not None else "—"
         ctx["主力净占比(%)"] = latest.get("主力净流入-净占比", "—")
 
-    # 资金流批量源（同花顺全市场）：优先于逐只东财源。
-    # 东财 push2his 实网长期限流、且原代码参数名传错（symbol vs stock），
-    # 导致「主力净流入」恒为「—」，B 条件的第 6 项永远为 False → B 永远 0 命中。
+    # 资金流批量源（同花顺全市场）：作为**兜底**——base 里若已有东财直连的
+    # f62（东财口径「主力」大单净额，与选股语义最贴），优先用 base 的。
+    # 历史上这里是 B 条件 0 命中的根因：东财逐只接口传错参数名恒返回 None，
+    # 而 ctx 里没有该字段 → 「主力净流入>0」永远 False。
     if ctx["主力净流入(万)"] in ("—", None) and fund_batch:
         from core.fund_flow_batch import enrich_batch
         enrich_batch(fund_batch, ctx, code)
@@ -254,6 +276,63 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
         debt = client.latest_report_value(fin, "资产负债率")
         ctx["扣非净利润(亿)"] = round(profit / 1e8, 4) if profit is not None else "—"
         ctx["资产负债率(%)"] = round(debt, 2) if debt is not None else "—"
+
+    # ---- 补充字段（来自 core/extra_fields.py 的全市场批量接口）----
+    # 近 3 日涨停次数：用涨停池的精确统计（能识别 ST 的 5% 涨停），
+    # 优先于日线涨幅近似；不在涨停池则为 0。
+    zt_map = extra.get("zt") or {}
+    if zt_map:
+        ctx["近3日涨停次数"] = int(zt_map.get(code, 0))
+
+    # 龙虎榜：上榜原因 + 净买额
+    lhb_item = (extra.get("lhb") or {}).get(code)
+    if lhb_item:
+        reason = str(lhb_item.get("上榜原因", "") or "").strip()
+        net = to_float(lhb_item.get("龙虎榜净买额"))
+        parts = [f"上榜{reason}"] if reason else []
+        if net is not None:
+            parts.append(f"净买额{net/1e4:.0f}万")
+        times = lhb_item.get("上榜次数")
+        if times and int(times) > 1:
+            parts.append(f"{int(times)}次")
+        ctx["龙虎榜"] = " | ".join(parts) if parts else "上榜"
+
+    # 大宗交易：成交额 + 折溢率
+    dz_item = (extra.get("dzjy") or {}).get(code)
+    if dz_item:
+        amount = to_float(dz_item.get("成交额"))
+        premium = to_float(dz_item.get("折溢率"))
+        parts = []
+        if amount is not None:
+            parts.append(f"成交{amount/1e4:.0f}万")
+        if premium is not None:
+            parts.append(f"折溢价{premium:+.2f}%")
+        ctx["大宗交易"] = " | ".join(parts) if parts else "有"
+
+    # 涨速：最近 3 分钟价格变化率（eltdx 1 分钟线批量算）
+    speed_val = (sector_data.get("speed") or {}).get(code)
+    if speed_val is not None:
+        ctx["涨速(%)"] = speed_val
+
+    # ---- 板块归属与热度（用户需求：知道股在哪个板块、哪个板块有人炒）----
+    # 板块归属：东财直连快照的 f100 已在 make_base 里写进「所属行业/所属板块」。
+    # 板块热度：用同花顺行业资金流（90 个行业，0.38 秒）按行业名匹配，
+    #           显示该股所属板块今日的涨跌幅 / 资金净额 / 领涨股。
+    sec_heat = sector_data.get("heat") or {}
+    if sec_heat and ctx.get("所属板块") not in ("—", "", None):
+        item = sec_heat.get(ctx["所属板块"])
+        if item:
+            pct = item.get("涨跌幅")
+            net = item.get("净额")
+            parts = []
+            if isinstance(pct, (int, float)):
+                parts.append(f"{pct:+.2f}%")
+            if net is not None:
+                parts.append(f"净{net/1e8:+.2f}亿")
+            leader = item.get("领涨股")
+            if leader:
+                parts.append(f"领涨{leader}")
+            ctx["板块热度"] = " ".join(parts)
     return ctx
 
 
@@ -364,6 +443,61 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
             print(f"[scan] fund flow batch failed, fallback to per-stock: {type(exc).__name__}: {exc}")
             fund_batch = {}
 
+    # ---- 补充字段批量预取（涨停池/龙虎榜/大宗交易）----
+    # 这些字段原先恒为「—」（北向资金/龙虎榜/大宗交易/主力净占比/涨速/所属行业），
+    # 现在用按日期区间的全市场批量接口一次补齐，整轮开销约 4 秒。
+    extra: dict = {}
+    if candidates:
+        try:
+            _t2 = time.time()
+            from core import extra_fields as extra_mod
+            _end = now.strftime("%Y%m%d")
+            _start = (now - timedelta(days=10)).strftime("%Y%m%d")
+            extra = {
+                "zt": extra_mod.fetch_zt_pool_series(now.strftime("%Y-%m-%d"), 3),
+                "lhb": extra_mod.fetch_lhb(_start, _end),
+                "dzjy": extra_mod.fetch_dzjy(_start, _end),
+            }
+            print(f"[scan] extra fields batch: zt={len(extra['zt'])} lhb={len(extra['lhb'])} "
+                  f"dzjy={len(extra['dzjy'])} in {time.time()-_t2:.1f}s")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] extra fields batch failed: {type(exc).__name__}: {exc}")
+            extra = {}
+
+    # ---- 涨速批量（eltdx 1 分钟线算最近 3 分钟价格变化率）----
+    speed_map: dict = {}
+    if candidates:
+        try:
+            _t4 = time.time()
+            from core.extra_fields import fetch_speed_batch
+            speed_map = fetch_speed_batch([b["代码"] for b in candidates], min_end)
+            if speed_map:
+                print(f"[scan] speed batch: {len(speed_map)}/{len(candidates)} codes "
+                      f"in {time.time()-_t4:.1f}s")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] speed batch failed: {type(exc).__name__}: {exc}")
+
+    # ---- 板块信息（行业归属已在 base + 同花顺行业热度 + 今日热点榜）----
+    # 用户需求：知道股大概是哪个板块、哪个板块有人炒起来。
+    # - 板块归属：东财直连快照 f100（新浪没有）→ 已在 make_base 写入
+    # - 行业热度：同花顺行业资金流 90 个，0.38 秒
+    # - 概念热点榜：同花顺概念资金流 387 个，0.84 秒
+    sector_data: dict = {}
+    if candidates:
+        try:
+            _t3 = time.time()
+            from core import sector as sector_mod
+            sector_data = {
+                "heat": sector_mod.fetch_industry_heat(),
+                "hot": sector_mod.fetch_hot_concepts(20) if sector_mod.is_hot_sector_enabled() else [],
+                "speed": speed_map,
+            }
+            print(f"[scan] sector data: heat={len(sector_data['heat'])} "
+                  f"hot={len(sector_data['hot'])} in {time.time()-_t3:.1f}s")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] sector data failed: {type(exc).__name__}: {exc}")
+            sector_data = {"speed": speed_map}
+
     # 并发 enrich：单只票要取日线/5分/15分/筹码/资金流/财报等 6 类数据，含失败重试，
     # 串行 101 只需 20+ 分钟，2 分钟定时根本跑不完（上一轮没结束下一轮就排队）。
     # 各线程处理不同 code，缓存按 code 分文件、requests 无状态，可安全并发。
@@ -378,7 +512,7 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
         future_map = {
             pool.submit(enrich, base["代码"], start, end, min_start, min_end,
                         pre_map.get(base["代码"]), fund_batch,
-                        to_float(base.get("现价(元)"))): base
+                        to_float(base.get("现价(元)")), extra, sector_data): base
             for base in candidates
         }
         for future in as_completed(future_map):
@@ -389,10 +523,19 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
             except Exception as exc:  # noqa: BLE001
                 print(f"[scan] enrich failed {base['代码']}: {exc}")
                 continue
-            # B 专属字段：妙想一次请求已带回（实时且稳）。若 akshare 逐只接口
-            # 失败让 ctx 为「—」，就用妙想值补上；两个都有值时以 akshare 为准。
-            # 这样 B 不再因某个 akshare 接口抖动而全军覆没。
-            for _k in ("主力净流入(万)", "扣非净利润(亿)", "资产负债率(%)", "MA5(元)"):
+            # 字段优先级（按数据源口径的准确度，不是简单谁有值谁赢）：
+            # - 主力净流入/占比：base 的东财直连 f62/f184（东财「主力」大单口径）
+            #   优先于 ctx 的同花顺全资金净额——东财口径更贴近选股语义。
+            # - 扣非净利润/资产负债率：ctx 的东财财报（datacenter-web）优先于 base 的妙想。
+            # - MA5：ctx 的本地日线计算优先。
+            # 缺一补一：任何一方为「—」时用另一方兜底。
+            if to_float(base.get("主力净流入(万)")) is not None:
+                ctx["主力净流入(万)"] = base["主力净流入(万)"]
+            elif to_float(ctx.get("主力净流入(万)")) is None:
+                ctx["主力净流入(万)"] = base.get("主力净流入(万)", "—")
+            if to_float(base.get("主力净占比(%)")) is not None:
+                ctx["主力净占比(%)"] = base["主力净占比(%)"]
+            for _k in ("扣非净利润(亿)", "资产负债率(%)", "MA5(元)"):
                 if to_float(ctx.get(_k)) is None and to_float(base.get(_k)) is not None:
                     ctx[_k] = base[_k]
             for condition in ("A", "B", "C"):
