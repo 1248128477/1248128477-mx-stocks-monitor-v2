@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from config.settings import CST, DERIVED_FIELDS, MAIN_FIELDS, TICKS_50, MIN_HISTORY_DAYS  # noqa: E402
+from config.settings import CST, DERIVED_FIELDS, MAIN_FIELDS, TICKS_50, MIN_HISTORY_DAYS, is_trading_day  # noqa: E402
 from core import akshare_client as client  # noqa: E402
 from core import eltdx_source  # noqa: E402  （可选批量 K 线源，默认关闭）
 from core.archiver import archive_day, archive_index  # noqa: E402
@@ -466,6 +466,13 @@ def close_day(now: datetime) -> None:
 
 def main() -> None:
     now = resolve_now()
+    # 【交易日守卫】非交易日大盘不成交，快照停在上一交易日收盘价；此时扫描会把
+    # 昨天的收盘数据盖上今天的时间戳，当成"当日新增"写库并推飞书（用户实测周六
+    # 补 15:00 收到昨天卡片）。FORCE=1 可显式绕过（仅限确需调试）。
+    if not is_trading_day(now.date()) and not os.environ.get("FORCE", ""):
+        print(f"[scan] {now:%Y-%m-%d} 非交易日（周末/节假日），跳过扫描与推送，"
+              f"避免把上一交易日快照写成今日数据（确需强制请设 FORCE=1）")
+        return
     # 收盘保险丝模式：只补收尾，不进刻点白名单守卫。
     if os.environ.get("CLOSE_DAY", "").lower() in {"1", "true", "yes"}:
         close_day(now)
