@@ -62,7 +62,17 @@ footer a{color:var(--accent);text-decoration:none;margin:0 8px}
 .foot-conds h4{margin:8px 0 4px;font-size:13px;color:var(--ink)}
 .foot-conds p{margin:0 0 6px;font-size:12px;line-height:1.7;color:var(--muted)}
 .foot-conds .common{margin-top:10px;padding-top:8px;border-top:1px solid #f1f5f9;color:#94a3b8}
-@media(max-width:768px){main{padding:12px 8px 30px}header.brand{padding:12px}nav{padding:6px}table{font-size:12px}footer{padding:14px 10px}.foot-conds h4{font-size:12px}}
+.hot-sector{max-width:960px;margin:0 auto 18px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#f8fafc}
+.hot-sector h3{margin:0 0 10px;font-size:14px;color:var(--ink)}
+.hot-col{margin-bottom:12px}
+.hot-col:last-child{margin-bottom:0}
+.hot-col h4{margin:0 0 6px;font-size:13px;color:var(--ink)}
+.hot-table{width:100%;border-collapse:collapse;font-size:12px}
+.hot-table th{text-align:left;padding:4px 6px;color:var(--muted);font-weight:500;border-bottom:1px solid var(--line);background:transparent}
+.hot-table td{padding:4px 6px;border-bottom:1px solid #eef2f7;font-variant-numeric:tabular-nums}
+.hot-table .rank{color:var(--muted);width:28px}
+.hot-table .leader{color:var(--muted)}
+@media(max-width:768px){main{padding:12px 8px 30px}header.brand{padding:12px}nav{padding:6px}table{font-size:12px}footer{padding:14px 10px}.foot-conds h4{font-size:12px}.hot-sector{padding:10px 8px}}
 """
 
 JS_TEMPLATE = """
@@ -236,6 +246,80 @@ def build_footer(csv_name: str, label: str, rows: list[dict], is_15: bool) -> st
     return status + conds + source
 
 
+def build_hot_sector_block() -> str:
+    """今日热点板块区块（概念资金流 TOP + 行业资金流 TOP）。
+
+    用户需求：知道「哪个板块有人炒起来」，好据此决定关注方向。
+    数据来自 core/sector.py：
+      - 概念题材榜：同花顺概念资金流（387 个概念，一次全拿，0.84 秒）
+      - 行业热度榜：同花顺行业资金流（90 个行业，0.38 秒）
+    两者都含「净额 / 涨跌幅 / 领涨股」，直接回答"谁在被炒"。
+    """
+    try:
+        from core import sector as sector_mod
+        hot = sector_mod.fetch_hot_concepts(15)
+        heat = sector_mod.fetch_industry_heat()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not hot and not heat:
+        return ""
+
+    parts = ['<section class="hot-sector"><h3>🔥 今日热点板块</h3>']
+
+    # 概念题材榜（按资金净额）
+    if hot:
+        rows = []
+        for item in hot:
+            net = item.get("净额")
+            net_txt = f"{net/1e8:+.2f}亿" if net is not None else "—"
+            pct = item.get("涨跌幅")
+            pct_txt = f"{pct:+.2f}%" if isinstance(pct, (int, float)) else "—"
+            leader = item.get("领涨股") or "—"
+            lead_pct = item.get("领涨股涨幅")
+            lead_txt = f"{leader} {lead_pct:+.1f}%" if leader != "—" and isinstance(lead_pct, (int, float)) else leader
+            rows.append(
+                f'<tr><td>{esc(item.get("板块", ""))}</td>'
+                f'<td class="{css_class(pct)}">{pct_txt}</td>'
+                f'<td class="{css_class(net)}">{net_txt}</td>'
+                f'<td class="leader">{esc(str(lead_txt))}</td></tr>'
+            )
+        parts.append(
+            '<div class="hot-col"><h4>题材概念（按资金净额）</h4><table class="hot-table">'
+            "<thead><tr><th>板块</th><th>涨跌幅</th><th>资金净额</th><th>领涨股</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        )
+
+    # 行业热度榜（同花顺 90 个细分行业，按资金净额）
+    ranked = sorted(
+        [v for v in heat.values() if v.get("净额") is not None],
+        key=lambda x: x["净额"], reverse=True,
+    )[:15]
+    if ranked:
+        rows = []
+        for i, item in enumerate(ranked, 1):
+            pct = item.get("涨跌幅")
+            net = item.get("净额")
+            leader = item.get("领涨股") or "—"
+            pct_cell = (f'<td class="{css_class(pct)}">{pct:+.2f}%</td>'
+                        if isinstance(pct, (int, float)) else "<td>—</td>")
+            net_cell = (f'<td class="{css_class(net)}">{net/1e8:+.2f}亿</td>'
+                        if net is not None else "<td>—</td>")
+            rows.append(
+                f'<tr><td class="rank">{i}</td>'
+                f'<td>{esc(item.get("名称", ""))}</td>'
+                f'{pct_cell}{net_cell}'
+                f'<td class="leader">{esc(leader)}</td></tr>'
+            )
+        parts.append(
+            '<div class="hot-col"><h4>细分行业（按资金净额）</h4><table class="hot-table">'
+            "<thead><tr><th>#</th><th>行业</th><th>涨跌幅</th><th>资金净额</th><th>领涨股</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        )
+
+    parts.append("</section>")
+    return "".join(parts)
+
+
 def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
     raw_rows = read_csv(DATA_DIR / csv_name)
     rows = sort_rows(raw_rows, is_15)
@@ -271,12 +355,14 @@ def render_table(file_name: str, csv_name: str, label: str, is_15: bool) -> str:
         JS_TEMPLATE.replace("__PAGE_SIZE__", str(PAGE_SIZE))
         .replace("__REFRESH_SEC__", str(PAGE_REFRESH_SECONDS))
     )
+    # 热点板块区块只在首页（A 页）展示，避免 6 个页面重复。
+    hot_block = build_hot_sector_block() if file_name == "indexA.html" else ""
     return (
         TEMPLATE.replace("__TITLE__", esc(label))
         .replace("__CSS__", CSS)
         .replace("__NAV__", nav)
         .replace("__HEAD__", head)
-        .replace("__BODY__", "".join(body_parts))
+        .replace("__BODY__", hot_block + "".join(body_parts))
         .replace("__FOOTER__", footer)
         .replace("__JS__", js)
     )
