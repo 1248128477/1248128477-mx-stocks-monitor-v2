@@ -125,6 +125,8 @@ MAIN_FIELDS = [
     "5分钟MACD",     "MACD口径",
     "所属板块",
     "板块热度",
+    "板块排名",
+    "板块内排名",
     "所属行业",
     "市盈率TTM", "市净率", "流通市值(亿)", "总市值(亿)",
     "获利比例", "平均成本(元)", "90成本-低(元)", "90成本-高(元)",
@@ -143,6 +145,8 @@ PAGES = [
     ("indexB15.html", "15分钟_csvB.csv", "15分钟_csvB.csv", "B15", "B15分钟", "B15分钟"),
     ("indexC.html", "csvC.csv", "15分钟_csvC.csv", "C", "C5分钟", "C15分钟"),
     ("indexC15.html", "15分钟_csvC.csv", "15分钟_csvC.csv", "C15", "C15分钟", "C15分钟"),
+    ("indexD.html", "csvD.csv", "15分钟_csvD.csv", "D", "D5分钟", "D15分钟"),
+    ("indexD15.html", "15分钟_csvD.csv", "15分钟_csvD.csv", "D15", "D15分钟", "D15分钟"),
 ]
 
 NAV_ITEMS = [
@@ -152,6 +156,8 @@ NAV_ITEMS = [
     ("indexB15.html", "⏱ B15分钟"),
     ("indexC.html", "⏱ C5分钟"),
     ("indexC15.html", "⏱ C15分钟"),
+    ("indexD.html", "🔥 D板块龙头"),
+    ("indexD15.html", "🔥 D15分钟"),
 ]
 
 MAX_ITEMS_PER_CARD = 30
@@ -189,7 +195,23 @@ CONDITIONS_TEXT = {
         "获利比例 20%–99%；涨幅 2.5%–5%；量比 > 1.2；换手率 5%–10%；"
         "总市值 50–2000 亿；日线 MACD柱 > 0；15分钟 MACD柱 > 0"
     ),
+    "D": (
+        "【板块龙头】所属板块当日涨幅排名进入前 15（热门板块）；"
+        "该股在同板块内涨幅排名进入前 5（板块龙头）；"
+        "涨幅 1%–8%；换手率 ≥ 3%；量比 > 1.2；现价 > 今开；日线 MACD柱 > 0"
+    ),
 }
-COMMON_EXCLUDE = "三套条件均排除：科创板 / 创业板 / 北证 / ST / 退市股"
+COMMON_EXCLUDE = "各套条件均排除：科创板 / 创业板 / 北证 / ST / 退市股"
+
+# ---- 条件 D「板块龙头」参数 ----
+# 用户需求（2026-12-13）：「知道股大概是哪个板块，哪个板块有人炒起来，我好决定」。
+# D = 在「当日热门板块」里挑「板块内涨幅居前」的龙头，而不是在全市场散票里挑。
+D_HOT_SECTOR_RANK = int(os.environ.get("D_HOT_SECTOR_RANK", "15"))  # 板块当日涨幅排名进前 N
+# 板块内排名进前 M。实测：M=3 时 96→25→1（太严，申万 31 个一级行业里"煤炭"这类
+# 大行业有几十只票，前 3 几乎不可能同时满足换手/量比门槛）；M=5 时命中数合理。
+D_LEADER_RANK = int(os.environ.get("D_LEADER_RANK", "5"))            # 板块内个股涨幅排名进前 M
+D_MAX_PCT = float(os.environ.get("D_MAX_PCT", "8"))                  # 涨幅上限（防追高）
+D_MIN_TURNOVER = float(os.environ.get("D_MIN_TURNOVER", "3"))        # 换手率下限
+D_MIN_RATIO = float(os.environ.get("D_MIN_RATIO", "1.2"))            # 量比下限
 # 浏览器端自动刷新间隔（秒），与抓取刻间隔保持一致。
 PAGE_REFRESH_SECONDS = TICK_MINUTES * 60
