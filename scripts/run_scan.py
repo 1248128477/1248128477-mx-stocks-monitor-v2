@@ -143,15 +143,19 @@ def make_base(row: dict) -> dict:
 
 
 def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
-           pre: dict | None = None) -> dict:
+           pre: dict | None = None, fund_batch: dict | None = None,
+           price: float | None = None) -> dict:
     """enrich 单只票的派生指标。
 
     pre: 可选的批量预取数据（来自 eltdx），形如
          {"daily": DataFrame, "5": DataFrame, "15": DataFrame}。
          命中则用之、跳过对应逐只 HTTP 请求；缺失/None 则回退原逐只源。
-         筹码/资金流/财报不属于 K 线，始终走原逐只源。
+    fund_batch: 可选的全市场资金流批量字典（来自 core/fund_flow_batch.py），
+         形如 {代码: {"净额": 元, ...}}。命中则直接取净额，省掉逐只资金流请求。
+    price: 可选的当前价，用于筹码「获利比例」的本地估算。
     """
     pre = pre or {}
+    fund_batch = fund_batch or {}
     ctx: dict = {
         "MACD": "—", "MACD柱": "—", "上一根MACD柱": "—",
         "15分钟MACD": "—", "15分钟MACD柱": "—", "15分钟上一根MACD柱": "—",
@@ -216,6 +220,19 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
             ("70成本-高", "70成本-高(元)"),
         ):
             ctx[dst] = latest.get(src, "—")
+    elif daily is not None and not daily.empty:
+        # 筹码兜底：东财 stock_cyq_em 走 push2，实网长期限流取不到，
+        # 导致 C 条件的「获利比例」恒为「—」→ C 恒 0 命中。
+        # 这里用日线成交量加权成本分布本地估算（中位误差约 5.5%），并标记来源。
+        try:
+            from core.chip_estimate import estimate_profit_ratio
+            _price = price
+            _est = estimate_profit_ratio(daily, _price)
+            if _est is not None:
+                ctx["获利比例"] = _est
+                ctx["获利比例来源"] = "估算"
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] chip estimate failed {code}: {exc}")
 
     fund = client.fetch_fund_flow(code)
     if fund is not None and not fund.empty:
@@ -223,6 +240,13 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
         main = to_float(latest.get("主力净流入-净额"))
         ctx["主力净流入(万)"] = round(main / 10000, 2) if main is not None else "—"
         ctx["主力净占比(%)"] = latest.get("主力净流入-净占比", "—")
+
+    # 资金流批量源（同花顺全市场）：优先于逐只东财源。
+    # 东财 push2his 实网长期限流、且原代码参数名传错（symbol vs stock），
+    # 导致「主力净流入」恒为「—」，B 条件的第 6 项永远为 False → B 永远 0 命中。
+    if ctx["主力净流入(万)"] in ("—", None) and fund_batch:
+        from core.fund_flow_batch import enrich_batch
+        enrich_batch(fund_batch, ctx, code)
 
     fin = client.fetch_financial(code)
     if fin is not None:
@@ -321,6 +345,25 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
     elif candidates and eltdx_source.enabled() and not eltdx_source.available():
         print("[scan] ELTDX_ENABLED=1 but eltdx not installed, fallback to per-stock")
 
+    # ---- 资金流批量预取（同花顺全市场，一次请求覆盖全部候选）----
+    # 原逐只资金流走东财 push2his，实网长期限流 + 原代码参数名传错（symbol vs stock），
+    # 导致「主力净流入」恒为「—」，B 条件第 6 项永远 False → B 永远 0 命中。
+    # 同花顺一次返回全市场 ~5200 只的流入/流出/净额，约 8~10 秒，不限流。
+    fund_batch: dict = {}
+    if candidates:
+        try:
+            _t1 = time.time()
+            from core.fund_flow_batch import fetch_fund_flow_batch
+            fund_batch = fetch_fund_flow_batch()
+            if fund_batch:
+                _hit = sum(1 for b in candidates if b["代码"] in fund_batch)
+                print(f"[scan] fund flow batch: {_hit}/{len(candidates)} codes in {time.time()-_t1:.1f}s")
+            else:
+                print("[scan] fund flow batch unavailable, fallback to per-stock")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[scan] fund flow batch failed, fallback to per-stock: {type(exc).__name__}: {exc}")
+            fund_batch = {}
+
     # 并发 enrich：单只票要取日线/5分/15分/筹码/资金流/财报等 6 类数据，含失败重试，
     # 串行 101 只需 20+ 分钟，2 分钟定时根本跑不完（上一轮没结束下一轮就排队）。
     # 各线程处理不同 code，缓存按 code 分文件、requests 无状态，可安全并发。
@@ -334,7 +377,8 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
     with ThreadPoolExecutor(max_workers=workers) as pool:
         future_map = {
             pool.submit(enrich, base["代码"], start, end, min_start, min_end,
-                        pre_map.get(base["代码"])): base
+                        pre_map.get(base["代码"]), fund_batch,
+                        to_float(base.get("现价(元)"))): base
             for base in candidates
         }
         for future in as_completed(future_map):
