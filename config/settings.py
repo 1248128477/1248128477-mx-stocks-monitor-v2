@@ -41,6 +41,30 @@ CACHE_DIR = ROOT / "cache"
 CST = timezone(timedelta(hours=8))
 SITE_URL = "https://1248128477.github.io/monitor/"
 
+
+# ---- 交易日守卫 ----
+# 非交易日（周末 + 法定节假日）大盘不成交，行情快照会停在上一交易日收盘价。
+# 若此时扫描/补录，会把"昨天的收盘快照"盖上今天的时间戳写进 CSV 并推飞书，
+# 造成"昨天的股票被当成今天新增"。这里统一拦截，从源头杜绝脏数据。
+# 节假日可用环境变量 TRADING_HOLIDAYS 补充（逗号分隔 YYYY-MM-DD），如调休工作日
+# 可用 TRADING_MAKEUP_DAYS 放行（逗号分隔 YYYY-MM-DD）。
+TRADING_HOLIDAYS = {
+    s.strip() for s in os.environ.get("TRADING_HOLIDAYS", "").split(",") if s.strip()
+}
+TRADING_MAKEUP_DAYS = {
+    s.strip() for s in os.environ.get("TRADING_MAKEUP_DAYS", "").split(",") if s.strip()
+}
+
+
+def is_trading_day(d) -> bool:
+    """是否为 A 股交易日：周一至周五且非节假日；调休工作日可放行。"""
+    day_str = d.strftime("%Y-%m-%d")
+    if day_str in TRADING_MAKEUP_DAYS:
+        return True
+    if d.weekday() >= 5:  # 5=周六 6=周日
+        return False
+    return day_str not in TRADING_HOLIDAYS
+
 # 抓取间隔（分钟）：默认 2 分钟一刻（在实时性与稳定性之间折中），可用环境变量
 # TICK_MINUTES 覆盖（1/2/3/5…）。1 分钟最贴近手机但对单轮耗时要求苛刻（需 <60s）；
 # 2 分钟间隔 120s、缓存 TTL 110s，余量更足不易堆积失败。本项目的扫描频率已定版 2 分钟，
