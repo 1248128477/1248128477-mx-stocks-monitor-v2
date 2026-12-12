@@ -76,6 +76,12 @@ scripts/     run_scan 单刻扫描 / batch_scan 一键补全天 / send_feishu �
   - 连接超时 `ELTDX_CONNECT_TIMEOUT`（默认 15s）+ 失败熔断：连不上时 15 秒内失败并本次不再重试，不会拖垮 2 分钟扫描节奏。
   - **许可证**：eltdx 走通达信 7709 非公开协议，ELTDX Research-Only License **仅允许个人学习/研究/非商业用途**，禁止商业服务/数据转售/自动交易。个人自用 + 推飞书在允许范围内。
   - 可调参数：`ELTDX_SERVERS` / `ELTDX_CONNS` / `ELTDX_BATCH` / `ELTDX_DAY_COUNT` / `ELTDX_MIN_COUNT`。
+- **交易日守卫（防"昨天写成今天"）**：非交易日（周末/节假日）大盘不成交，行情快照停在
+  上一交易日收盘价。若此时扫描/补录/收盘，会把昨天的股票盖上今天的时间戳写进 CSV，
+  再当成"当日新增"推飞书（2026-12-12 周六补 15:00 就出现过，现价与 12-11 收盘完全相同）。
+  现在 `run_scan.py`（含 close_day）与 `batch_scan.py` 入口统一用 `is_trading_day()` 拦截：
+  非交易日直接跳过，不写库、不推送。节假日可用 `TRADING_HOLIDAYS` 补充、调休工作日用
+  `TRADING_MAKEUP_DAYS` 放行；确需强制跑设 `FORCE=1`（跳过守卫，慎用）。
 - **次日回填**：每日 15:00 扫描后自动回填"待跟踪"历史行的次日收盘/最高/策略收益与跟踪
   状态；也可手动 `python scripts/backfill.py`。
 - **部署**：`pages.yml` 监听 `data/**`、`web/**` 的 push 自动部署，扫描脚本不再显式 dispatch，
