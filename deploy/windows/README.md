@@ -15,6 +15,7 @@ deploy/windows/
   run_push.bat       供计划任务调用的 15 分钟飞书卡片
   run_close.bat      供计划任务调用的收盘收尾
   setup_task.bat     以管理员身份注册 3 个 Windows 计划任务
+  check_task.bat     一键查看 3 个任务是否注册成功、下次运行时间
   remove_task.bat    卸载上述计划任务
 ```
 
@@ -63,6 +64,13 @@ FEISHU_SECRET=你的飞书签名密钥
 | `monitor_scan_2min` | 交易日每 2 分钟（09:00–15:05） | 扫描 + 写 CSV + 渲染 + 推当日新增卡片 |
 | `monitor_feishu_15min` | 交易日每 15 分钟（09:02 起） | 推 15 分钟入选卡片 |
 | `monitor_close` | 交易日 15:30 | 收盘收尾（补 15:00 时点 + 次日回填） |
+
+> **注意**：Windows 的 `schtasks` 不允许「每 N 分钟」计划再指定星期几（`/D` 与 `/SC MINUTE` 冲突），
+> 所以扫描/推送任务按每天 09:00–15:05、09:02–15:47 的时段每 N 分钟触发，**周末和非交易刻由脚本内部守卫秒退**，
+> 不会写数据也不会推卡片。只有 15:30 的收盘任务是真正按工作日注册。
+
+注册后双击 `check_task.bat` 验证：应列出 3 个任务及其「Next Run Time / Repeat: Every」；
+若显示 `NOT REGISTERED` 说明没注册成功，重新右键 `setup_task.bat` → 以管理员身份运行。
 
 脚本内置刻点白名单（2 分钟一刻，约 122 刻）和 18 刻守卫，非交易刻会立即退出。
 单实例锁防止上一轮未结束时重复写入。日志在 `logs/scan.log`、`logs/push.log`、`logs/close.log`。
