@@ -208,3 +208,94 @@ def fetch_hot_concepts(top_n: int = 20) -> list[dict]:
 def is_hot_sector_enabled() -> bool:
     """概念热点榜是否启用（默认开，0.84 秒成本很低）。"""
     return os.environ.get("HOT_SECTOR", "1").strip().lower() in {"1", "true", "yes"}
+
+
+def compute_leader_ranks(spot_df=None) -> dict[str, dict]:
+    """算「板块当日排名」与「个股在板块内排名」。
+
+    返回 {代码: {"板块排名": int|None, "板块内排名": int|None, "板块": 行业名}}。
+
+    数据来源：
+      - 行业归属：东财直连快照的 f100（已在 base 里），或申万映射缓存
+      - 个股涨幅：全市场快照（新浪/东财）
+      - 板块热度排名：申万一级行业实时行情 index_spot_sw('一级行业')（31 个）
+
+    「板块内排名」= 该股在同板块所有股票里按当日涨幅的名次（1=领涨）。
+    """
+    import pandas as pd
+
+    # 1) 板块归属
+    industry_map = read_industry_map()
+
+    # 2) 全市场个股涨幅（快照）
+    if spot_df is None:
+        try:
+            from core import akshare_client as client_mod
+            spot_df = client_mod.normalize_spot(client_mod.fetch_spot())
+        except Exception:  # noqa: BLE001
+            return {}
+    if spot_df is None or spot_df.empty or "代码" not in spot_df.columns:
+        return {}
+
+    pct_col = next((c for c in ("涨跌幅", "当日涨幅(%)") if c in spot_df.columns), None)
+    ind_col = next((c for c in ("所属行业", "所属板块") if c in spot_df.columns), None)
+    if not pct_col:
+        return {}
+
+    rows = []
+    for _, r in spot_df.iterrows():
+        code = str(r.get("代码", "")).strip().zfill(6)
+        if not code or code == "000000":
+            continue
+        pct = _to_float(r.get(pct_col))
+        if pct is None:
+            continue
+        sector = ""
+        if ind_col:
+            sector = str(r.get(ind_col, "") or "").strip()
+        if not sector:
+            sector = industry_map.get(code, "")
+        rows.append({"代码": code, "涨幅": pct, "板块": sector})
+
+    if not rows:
+        return {}
+    df = pd.DataFrame(rows)
+
+    # 3) 板块内排名（按涨幅降序）
+    df = df.sort_values(["板块", "涨幅"], ascending=[True, False])
+    df["板块内排名"] = df.groupby("板块").cumcount() + 1
+    df = df[df["板块"] != ""]
+
+    # 4) 板块当日排名（申万 31 个行业的涨幅排名；拿不到则留空）
+    sector_rank = {}
+    spot_ind = fetch_sw_industry_spot()
+    for item in spot_ind.values():
+        if item.get("排名"):
+            sector_rank[item["名称"]] = item["排名"]
+    if not sector_rank:
+        # 退回用同花顺行业热度按涨幅排名（90 个细分行业）
+        heat = fetch_industry_heat()
+        ranked = sorted(
+            [v for v in heat.values() if isinstance(v.get("涨跌幅"), (int, float))],
+            key=lambda x: x["涨跌幅"], reverse=True,
+        )
+        for i, v in enumerate(ranked, 1):
+            sector_rank[v["名称"]] = i
+
+    out: dict[str, dict] = {}
+    for _, r in df.iterrows():
+        out[r["代码"]] = {
+            "板块": r["板块"],
+            "板块内排名": int(r["板块内排名"]),
+            "板块排名": sector_rank.get(r["板块"]),
+        }
+    return out
+
+
+def _to_float(value):
+    try:
+        if value is None or value == "" or value == "—":
+            return None
+        return float(str(value).replace("%", "").replace(",", ""))
+    except (TypeError, ValueError):
+        return None
