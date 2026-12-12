@@ -9,6 +9,7 @@
 deploy/windows/
   install.bat        一键安装（建 venv + 装依赖 + 生成 .env）
   test_scan.bat      手动跑一轮验证（DRY_RUN，不推飞书）
+  test_feishu.bat    发一张测试卡片，验证飞书通道是否配置正确
   probe_eltdx.bat    探测 eltdx 批量源是否可用（可选加速）
   run_scan.bat       供计划任务调用的单刻扫描（带单实例锁）
   run_push.bat       供计划任务调用的 15 分钟飞书卡片
@@ -72,7 +73,10 @@ FEISHU_SECRET=你的飞书签名密钥
 
 - **`py` 不识别**：装 Python 时勾选了 Add to PATH / py launcher；或直接用 python.org 的 3.12 安装包重装。
 - **计划任务没跑**：确认用管理员注册；在「任务计划程序」里查 `monitor_*` 任务的上次运行结果。
-- **飞书没卡片**：确认 `.env` 的 webhook/secret 正确；当日新增/15分钟规则是「有命中才推」，无命中不推属正常。
+- **飞书没卡片**：先双击 `test_feishu.bat` 发一张测试卡片——收到即说明 webhook 配置正确、
+  通道没问题（用「自定义关键词」建的机器人无需填 `FEISHU_SECRET`，留空即可）；
+  若测试卡都收不到，检查 `.env` 的 `FEISHU_WEBHOOK` 是否正确。
+  测试卡正常但仍无业务卡片，是因为当日新增/15分钟规则「有命中才推」，无命中不推属正常。
 - **eltdx 连不上**：保持 `ELTDX_ENABLED=0`，自动走新浪/腾讯免费源，只是慢一些，不影响正确性。
 - **页面打不开**：先跑过 `test_scan.bat` 或定时任务生成 `web/*.html`，再开 `start_web.bat`。
 
