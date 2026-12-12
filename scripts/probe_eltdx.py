@@ -26,7 +26,7 @@ def main() -> int:
         print("[probe] connect OK")
     except Exception as e:  # noqa: BLE001
         print(f"[probe] FAIL: 连接失败 {type(e).__name__}: {e}")
-        print("[probe] 若跑在 GitHub Actions：境外 runner 可能连不通国内通达信服务器，请改用本地/飞牛 NAS。")
+        print("[probe] 若跑在 GitHub Actions：境外 runner 可能连不通国内通达信服务器，请改用本地电脑。")
         return 1
 
     # 2) 日线批量（真实成交额 + qfq）
