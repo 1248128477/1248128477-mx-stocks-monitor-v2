@@ -182,6 +182,8 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
         "15分钟MACD": "—", "15分钟MACD柱": "—", "15分钟上一根MACD柱": "—",
         "5分钟MACD": "—", "MACD口径": "—",
         "MA5(元)": "—", "近3日涨停次数": "—",
+        "所属板块": "—", "板块热度": "—",
+        "板块排名": "—", "板块内排名": "—",
         "获利比例": "—", "平均成本(元)": "—",
         "90成本-低(元)": "—", "90成本-高(元)": "—",
         "70成本-低(元)": "—", "70成本-高(元)": "—",
@@ -314,25 +316,49 @@ def enrich(code: str, start: str, end: str, min_start: str, min_end: str,
     if speed_val is not None:
         ctx["涨速(%)"] = speed_val
 
+    # 板块排名 & 板块内排名（条件 D「板块龙头」判定用）
+    rank_item = (sector_data.get("ranks") or {}).get(code)
+    if rank_item:
+        if rank_item.get("板块") and ctx.get("所属板块") in ("—", "", None):
+            ctx["所属板块"] = rank_item["板块"]
+            ctx["所属行业"] = rank_item["板块"]
+        if rank_item.get("板块排名") is not None:
+            ctx["板块排名"] = rank_item["板块排名"]
+        if rank_item.get("板块内排名") is not None:
+            ctx["板块内排名"] = rank_item["板块内排名"]
+
     # ---- 板块归属与热度（用户需求：知道股在哪个板块、哪个板块有人炒）----
-    # 板块归属：东财直连快照的 f100 已在 make_base 里写进「所属行业/所属板块」。
-    # 板块热度：用同花顺行业资金流（90 个行业，0.38 秒）按行业名匹配，
-    #           显示该股所属板块今日的涨跌幅 / 资金净额 / 领涨股。
+    # 板块归属用申万一级行业（东财 f100 / 申万映射），因此热度也优先用
+    # **申万同口径**的实时行情（涨跌幅 + 在 31 个行业里的排名）；
+    # 同花顺 90 个细分行业口径不同，只在名称能对上时作为补充。
     sec_heat = sector_data.get("heat") or {}
-    if sec_heat and ctx.get("所属板块") not in ("—", "", None):
-        item = sec_heat.get(ctx["所属板块"])
-        if item:
-            pct = item.get("涨跌幅")
-            net = item.get("净额")
-            parts = []
-            if isinstance(pct, (int, float)):
-                parts.append(f"{pct:+.2f}%")
-            if net is not None:
-                parts.append(f"净{net/1e8:+.2f}亿")
-            leader = item.get("领涨股")
-            if leader:
-                parts.append(f"领涨{leader}")
-            ctx["板块热度"] = " ".join(parts)
+    sec_spot = sector_data.get("spot") or {}
+    sector_name = ctx.get("所属板块")
+    if sector_name not in ("—", "", None):
+        sw_item = next(
+            (v for v in sec_spot.values() if v.get("名称") == sector_name), None
+        )
+        if sw_item and sw_item.get("涨跌幅") is not None:
+            rank = sw_item.get("排名")
+            total = sw_item.get("总数")
+            ctx["板块热度"] = (
+                f"{sw_item['涨跌幅']:+.2f}% ({rank}/{total})" if rank
+                else f"{sw_item['涨跌幅']:+.2f}%"
+            )
+        else:
+            item = sec_heat.get(sector_name)
+            if item:
+                pct = item.get("涨跌幅")
+                net = item.get("净额")
+                parts = []
+                if isinstance(pct, (int, float)):
+                    parts.append(f"{pct:+.2f}%")
+                if net is not None:
+                    parts.append(f"净{net/1e8:+.2f}亿")
+                leader = item.get("领涨股")
+                if leader:
+                    parts.append(f"领涨{leader}")
+                ctx["板块热度"] = " ".join(parts)
     return ctx
 
 
@@ -349,6 +375,7 @@ def build_row(base: dict, ctx: dict, condition: str, stamp: str) -> dict:
         "A": "日线=折中版+动能转强；15分钟=折中版+动能转强",
         "B": "日线=折中版；15分钟=折中版",
         "C": "日线=折中版；15分钟=折中版+动能转强",
+        "D": "日线=折中版（板块龙头）",
     }.get(condition, "—")
     row["首次入选日期"] = stamp[:10]
     row["首次入选时间"] = stamp[11:16]
@@ -487,13 +514,18 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
         try:
             _t3 = time.time()
             from core import sector as sector_mod
+            # 板块内排名需要全市场个股 + 行业归属 → 用快照算一次，全市场约 1~2 秒
+            leader_ranks = sector_mod.compute_leader_ranks(spot)
             sector_data = {
                 "heat": sector_mod.fetch_industry_heat(),
+                "spot": sector_mod.fetch_sw_industry_spot(),
                 "hot": sector_mod.fetch_hot_concepts(20) if sector_mod.is_hot_sector_enabled() else [],
                 "speed": speed_map,
+                "ranks": leader_ranks,
             }
             print(f"[scan] sector data: heat={len(sector_data['heat'])} "
-                  f"hot={len(sector_data['hot'])} in {time.time()-_t3:.1f}s")
+                  f"hot={len(sector_data['hot'])} ranks={len(leader_ranks)} "
+                  f"in {time.time()-_t3:.1f}s")
         except Exception as exc:  # noqa: BLE001
             print(f"[scan] sector data failed: {type(exc).__name__}: {exc}")
             sector_data = {"speed": speed_map}
@@ -506,7 +538,7 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
     # 更稳。需要时可用 SCAN_WORKERS 环境变量覆盖（上限 12）。
     workers = max(1, min(12, int(os.environ.get("SCAN_WORKERS", "6"))))
     print(f"[scan] enrich workers={workers}")
-    new_by_condition: dict[str, list[dict]] = {"A": [], "B": [], "C": []}
+    new_by_condition: dict[str, list[dict]] = {"A": [], "B": [], "C": [], "D": []}
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         future_map = {
@@ -538,7 +570,7 @@ def scan_tick(now: datetime) -> tuple[list[dict], str]:
             for _k in ("扣非净利润(亿)", "资产负债率(%)", "MA5(元)"):
                 if to_float(ctx.get(_k)) is None and to_float(base.get(_k)) is not None:
                     ctx[_k] = base[_k]
-            for condition in ("A", "B", "C"):
+            for condition in ("A", "B", "C", "D"):
                 if evaluate(condition, base, ctx):
                     new_by_condition[condition].append(build_row(base, ctx, condition, stamp))
             if done % 20 == 0 or done == len(candidates):
