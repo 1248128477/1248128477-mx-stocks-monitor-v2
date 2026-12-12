@@ -76,6 +76,20 @@ scripts/     run_scan 单刻扫描 / batch_scan 一键补全天 / send_feishu �
   - 连接超时 `ELTDX_CONNECT_TIMEOUT`（默认 15s）+ 失败熔断：连不上时 15 秒内失败并本次不再重试，不会拖垮 2 分钟扫描节奏。
   - **许可证**：eltdx 走通达信 7709 非公开协议，ELTDX Research-Only License **仅允许个人学习/研究/非商业用途**，禁止商业服务/数据转售/自动交易。个人自用 + 推飞书在允许范围内。
   - 可调参数：`ELTDX_SERVERS` / `ELTDX_CONNS` / `ELTDX_BATCH` / `ELTDX_DAY_COUNT` / `ELTDX_MIN_COUNT`。
+- **B / C 条件修复（实测 2026-12-13）**：此前 **B、C 条件恒 0 命中**，根因是接口层两处缺陷——
+  1. `fetch_fund_flow` 给东财 `stock_fund_flow_individual_hist_em` 传了 `symbol=`，而该函数形参是
+     `stock=` → `TypeError` 被吞 → 「主力净流入」恒为「—」→ B 条件第 6 项永远 False；
+  2. 「获利比例」唯一来源东财 `stock_cyq_em` 走 push2 限流 → 恒为「—」→ C 条件永远 False。
+  修复后同一时刻实测：**A=8、B=34、C=8**（修复前 A=8、B=0、C=0）。
+  - **资金流**：改用同花顺 `stock_fund_flow_individual_ths(symbol='即时')`——**一次请求拿全市场
+    5220 只**的流入/流出/净额（8.7 秒），替代逐只东财，且不走 push2（`core/fund_flow_batch.py`）。
+  - **筹码获利比例**：东财不可用时，用日线成交量加权成本分布本地估算（`core/chip_estimate.py`），
+    中位误差约 5.5%，页面标注为「估算」；东财恢复后仍优先用东财真值。
+  - **东财并非全盘弃用**：实测东财 **datacenter-web（财报）正常**，只有 **push2 系**（快照/日线/
+    分钟线/筹码/资金流）被限流。push2 系内部 `py_mini_racer` 在并发 enrich 线程中会触发
+    `Segmentation fault (exit 139)`，故默认关闭（`EM_PER_STOCK=1` 可开启）。
+  - 完整实测数据与表头规范见 **[docs/数据源选型.md](docs/数据源选型.md)**，
+    复现命令 `python scripts/bench_sources.py`。
 - **交易日守卫（防"昨天写成今天"）**：非交易日（周末/节假日）大盘不成交，行情快照停在
   上一交易日收盘价。若此时扫描/补录/收盘，会把昨天的股票盖上今天的时间戳写进 CSV，
   再当成"当日新增"推飞书（2026-12-12 周六补 15:00 就出现过，现价与 12-11 收盘完全相同）。
