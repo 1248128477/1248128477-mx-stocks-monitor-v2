@@ -116,3 +116,7 @@ def enrich_batch(batch: dict[str, dict], ctx: dict, code: str) -> None:
     # 逐只源里「主力净流入(万)」单位是万元；此处「净额」是全资金净流入，语义更接近
     # 东财口径的「主力净流入」，同样换算成万元写入，量级一致可直接比较。
     ctx["主力净流入(万)"] = round(net / 1e4, 2)
+    # 主力净占比 = 净额 / 成交额（东财口径的「主力净流入-净占比」同义）。
+    turnover = item.get("成交额")
+    if turnover:
+        ctx["主力净占比(%)"] = round(net / turnover * 100, 2)
