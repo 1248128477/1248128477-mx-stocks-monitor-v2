@@ -83,19 +83,6 @@ def is_trading_day(d) -> bool:
 # cron-job.org 的扫描任务分钟字段填 */2。
 TICK_MINUTES = max(1, min(30, int(os.environ.get("TICK_MINUTES", "2"))))
 
-# 东财 push2 系逐只接口开关（默认关闭）。
-# 实测（本机 benchmark，scripts/bench_sources.py）：
-#   东财 datacenter-web 系 → 可用：financial_abstract（财报）1.0s/只 ✅
-#   东财 push2 系         → 全部 Push2RateLimitError（IP 被限流）：
-#       spot_em / hist_em / hist_min_em / cyq_em / fund_flow_individual_hist_em
-#       且 push2 系内部 py_mini_racer 反爬引擎在并发线程中会触发
-#       Segmentation fault（exit 139），整轮扫描直接崩溃。
-# 因此：财报继续用东财（datacenter-web，稳定）；push2 系的逐只接口默认不调用，
-# 资金流改走同花顺全市场批量（core/fund_flow_batch.py），
-# 筹码分布用日线成交量加权成本分布本地估算（core/chip_estimate.py）。
-# 若在别的网络环境下东财 push2 可用，设 EM_PER_STOCK=1 打开直连。
-EM_PER_STOCK = os.environ.get("EM_PER_STOCK", "0").strip().lower() in {"1", "true", "yes"}
-
 
 def _build_ticks(step: int) -> list[str]:
     """按 step 分钟生成交易日刻表：09:30–11:30、13:00–15:00（含 15:00）。"""
@@ -135,7 +122,9 @@ MAIN_FIELDS = [
     "振幅(%)", "涨速(%)",
     "MACD", "MACD柱", "上一根MACD柱",
     "15分钟MACD", "15分钟MACD柱", "15分钟上一根MACD柱",
-    "5分钟MACD", "MACD口径",
+    "5分钟MACD",     "MACD口径",
+    "所属板块",
+    "板块热度",
     "所属行业",
     "市盈率TTM", "市净率", "流通市值(亿)", "总市值(亿)",
     "获利比例", "平均成本(元)", "90成本-低(元)", "90成本-高(元)",
