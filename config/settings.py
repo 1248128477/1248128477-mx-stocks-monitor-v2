@@ -46,11 +46,23 @@ SITE_URL = "https://1248128477.github.io/monitor/"
 # 非交易日（周末 + 法定节假日）大盘不成交，行情快照会停在上一交易日收盘价。
 # 若此时扫描/补录，会把"昨天的收盘快照"盖上今天的时间戳写进 CSV 并推飞书，
 # 造成"昨天的股票被当成今天新增"。这里统一拦截，从源头杜绝脏数据。
-# 节假日可用环境变量 TRADING_HOLIDAYS 补充（逗号分隔 YYYY-MM-DD），如调休工作日
-# 可用 TRADING_MAKEUP_DAYS 放行（逗号分隔 YYYY-MM-DD）。
-TRADING_HOLIDAYS = {
+# 默认已内置 2026 年全年 A 股休市日（仅列工作日休市日，周末由 weekday 判断自动拦截）。
+# 数据来源：上海证券交易所《关于2026年部分节假日休市安排的通知》上证公告〔2025〕45号
+# （2025-12-22 发布）。若要覆盖，设环境变量 TRADING_HOLIDAYS（逗号分隔，会追加到内置列表）；
+# 调休工作日（周末但开盘）用 TRADING_MAKEUP_DAYS 放行（逗号分隔 YYYY-MM-DD）。
+DEFAULT_2026_HOLIDAYS = {
+    "2026-01-01", "2026-01-02",                                   # 元旦
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",  # 春节
+    "2026-04-06",                                                 # 清明
+    "2026-05-01", "2026-05-04", "2026-05-05",                     # 劳动节
+    "2026-06-19",                                                 # 端午
+    "2026-09-25",                                                 # 中秋
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",  # 国庆
+}
+_env_holidays = {
     s.strip() for s in os.environ.get("TRADING_HOLIDAYS", "").split(",") if s.strip()
 }
+TRADING_HOLIDAYS = DEFAULT_2026_HOLIDAYS | _env_holidays
 TRADING_MAKEUP_DAYS = {
     s.strip() for s in os.environ.get("TRADING_MAKEUP_DAYS", "").split(",") if s.strip()
 }
