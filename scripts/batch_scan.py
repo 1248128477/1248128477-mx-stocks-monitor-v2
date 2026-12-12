@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from config.settings import CST, TICKS_50  # noqa: E402
+from config.settings import CST, TICKS_50, is_trading_day  # noqa: E402
 from core.feishu import send_daily_card  # noqa: E402
 from core.renderer import render_all  # noqa: E402
 from scripts.run_scan import scan_tick, git, DRY_RUN  # noqa: E402
@@ -55,6 +55,14 @@ def main() -> None:
     date_text, ticks = resolve_batch_window()
     no_push = os.environ.get("BATCH_NO_PUSH", "").lower() in {"1", "true", "yes"}
     print(f"[batch] date={date_text} ticks={len(ticks)} ({ticks[0]}~{ticks[-1]}) dry_run={DRY_RUN}")
+
+    # 【交易日守卫】本脚本用"当前行情快照"按补录时刻判定，非交易日快照是上一交易日
+    # 收盘价，补录会把昨天的股票写成今天新增并推飞书。FORCE=1 可显式绕过。
+    batch_day = datetime.strptime(date_text, "%Y-%m-%d").date()
+    if not is_trading_day(batch_day) and not os.environ.get("FORCE", ""):
+        print(f"[batch] {date_text} 非交易日，跳过补录，避免把上一交易日快照写成今日数据"
+              f"（确需强制请设 FORCE=1）")
+        return
 
     all_new_accum: list[dict] = []
     for idx, tick in enumerate(ticks, 1):
